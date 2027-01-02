@@ -1619,6 +1619,7 @@ dependencies = [
  "noa-grid",
  "noa-ipc",
  "noa-pty",
+ "noa-remote",
  "noa-render",
  "noa-theme",
  "noa-vt",
@@ -1725,6 +1726,16 @@ dependencies = [
  "noa-core",
  "parking_lot",
  "portable-pty",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "noa-remote"
+version = "0.9.57"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 

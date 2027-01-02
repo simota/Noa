@@ -110,8 +110,24 @@ pub(crate) fn apply_pane_layout_live(
 /// from the *same* `targets`, so they can never diverge, and intermediate
 /// (skipped) sizes reach neither — no SIGWINCH storm into a grid we didn't
 /// reflow. A pane that closed mid-drag is simply absent from `surfaces` and
-/// skipped; a dropped `resize_tx` is ignored (no panic).
-pub(crate) fn apply_pane_grid_resize(state: &mut WindowState, targets: &[(PaneId, GridSize)]) {
+/// skipped; a pty whose child is gone keeps its size (no panic).
+pub(crate) fn apply_pane_grid_resize(
+    side: &mut operating_side::OperatingSide,
+    surfaces: &mut HashMap<PaneId, Surface>,
+    places: &[(PaneId, GridSize)],
+) {
+    for (pane, surface) in surfaces.iter_mut() {
+        surface.hand_over_asks(side.asks_taken_on(*pane));
+    }
+    let targets: Vec<(PaneId, GridSize)> = side
+        .sizes(places)
+        .into_iter()
+        .map(|(pane_id, grid_size)| {
+            let surface = surfaces.get_mut(&pane_id);
+            let shown = surface.map_or(grid_size, |surface| surface.grid_for(grid_size));
+            (pane_id, shown)
+        })
+        .collect();
     // Grid-first ordering (all `GridResize` actions before any `PtyResize`) is
     // built and invariant-tested by `pane_resize_batch_plan`.
     let plan = pane_resize_batch_plan(targets.iter().copied());
@@ -124,8 +140,7 @@ pub(crate) fn apply_pane_grid_resize(state: &mut WindowState, targets: &[(PaneId
     let changed: std::collections::HashSet<PaneId> = targets
         .iter()
         .filter(|(pane_id, grid_size)| {
-            state
-                .surfaces
+            surfaces
                 .get(pane_id)
                 .is_some_and(|surface| surface.grid_size != *grid_size)
         })
@@ -136,7 +151,7 @@ pub(crate) fn apply_pane_grid_resize(state: &mut WindowState, targets: &[(PaneId
         let PaneResizeAction::GridResize(pane_id, grid_size) = *action else {
             continue;
         };
-        let Some(surface) = state.surfaces.get_mut(&pane_id) else {
+        let Some(surface) = surfaces.get_mut(&pane_id) else {
             continue;
         };
         // Kept in lockstep with the terminal grid (throttled together): it is
@@ -160,13 +175,17 @@ pub(crate) fn apply_pane_grid_resize(state: &mut WindowState, targets: &[(PaneId
         if !changed.contains(&pane_id) {
             continue;
         }
-        if let Some(surface) = state.surfaces.get(&pane_id) {
+        if let Some(surface) = surfaces.get(&pane_id) {
             match &surface.transport {
                 SurfaceTransport::Local(local) => {
-                    let _ = local.resize_tx.send(grid_size);
+                    if let Err(err) = (local.resize_pty)(grid_size) {
+                        log::debug!("pane {pane_id:?} keeps its pty size: {err}");
+                    }
                 }
                 SurfaceTransport::Remote(remote) => {
-                    if let Some(connection) = remote.connection.as_ref() {
+                    if remote.mirrored.is_none()
+                        && let Some(connection) = remote.connection.as_ref()
+                    {
                         let _ = connection.resize(grid_size);
                     }
                 }

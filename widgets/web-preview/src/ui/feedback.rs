@@ -20,7 +20,7 @@ use web_preview::model::{Feedback, Mark, PromptDraft};
 use web_preview::review::{Progress, Seen};
 use web_preview::wire::Request;
 
-use super::panel::{Action, Mode, Panel, UiState};
+use super::panel::{Action, FarHost, Mode, Panel, UiState};
 use super::review::{Conversation, Handing, counted, look_of, not_handed_over};
 use crate::appearance::{font, space};
 use crate::chrome::destructive;
@@ -42,6 +42,17 @@ const COMPOSING: &str = "プロンプトを作っています…";
 const NO_PANES_IN_A_DEMO: &str = "デモ表示では送信先のペインを調べません";
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn no_panes_of(host: &str) -> String {
+    format!(
+        "{host} のペインにはまだ送信できません。{}",
+        whose_pictures(host)
+    )
+}
+
+fn whose_pictures(host: &str) -> String {
+    format!("コピーしたプロンプトにある画像のパスは、{host} のものです")
+}
 
 trait Post {
     fn list(&self, identity: &Path);
@@ -590,7 +601,13 @@ impl Delivery {
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, prompt: &Prompt) {
+    fn sync(
+        &mut self,
+        tree: &mut UiTree,
+        text: &mut TextStore,
+        prompt: &Prompt,
+        host: Option<&FarHost>,
+    ) {
         if !self.listing_shown {
             self.show_listing(tree, text);
             self.listing_shown = true;
@@ -619,6 +636,12 @@ impl Delivery {
             "送信先のペインを選ぶと送信できます".into()
         } else {
             String::new()
+        };
+        let hint = match host {
+            None => hint,
+            Some(FarHost { name, noa: None }) => no_panes_of(name),
+            Some(FarHost { name, .. }) if hint.is_empty() => whose_pictures(name),
+            Some(FarHost { name, .. }) => format!("{hint}\n{}", whose_pictures(name)),
         };
         tree.set_hidden(self.hint, hint.is_empty());
         set_label(tree, self.hint, hint);
@@ -711,6 +734,9 @@ impl Delivery {
         }
         if state.demo {
             return vec![Action::Notice(NO_PANES_IN_A_DEMO.into())];
+        }
+        if let Some(host) = state.host_without_its_noa() {
+            return vec![Action::Notice(no_panes_of(&host.name))];
         }
         let Some(view) = &state.view else {
             return vec![Action::Notice("接続してから選んでください".into())];
@@ -915,7 +941,13 @@ impl FeedbackPanel {
 
 impl Panel for FeedbackPanel {
     fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self {
-        let start: StartPost = Box::new(|wake| Box::new(Courier::start(wake)));
+        let noa = state.noa_of_the_host().cloned();
+        let start: StartPost = Box::new(move |wake| {
+            Box::new(match &noa {
+                Some(noa) => Courier::to_the_host(noa.clone(), wake),
+                None => Courier::start(wake),
+            })
+        });
         Self::with_post(tree, parent, state, start)
     }
 
@@ -924,7 +956,8 @@ impl Panel for FeedbackPanel {
         if self.prompt.sync(tree, state) {
             self.delivery.result = None;
         }
-        self.delivery.sync(tree, text, &self.prompt);
+        let host = state.far_host.as_ref();
+        self.delivery.sync(tree, text, &self.prompt, host);
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -1176,6 +1209,8 @@ mod tests {
             let woken = Arc::new(Mutex::new(0));
             let wakes = woken.clone();
             let state = UiState {
+                far_host: None,
+                carried: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Annotate,
@@ -1878,6 +1913,22 @@ mod tests {
         assert_eq!(bench.panel.delivery.chosen, Some(pane(1, None)));
         assert!(bench.tree.is_hidden(bench.panel.delivery.panes));
         assert!(bench.tree.is_enabled(bench.panel.delivery.send));
+    }
+
+    #[test]
+    fn a_window_of_another_mac_looks_for_no_pane_and_says_why() {
+        let mut bench = Bench::new();
+        bench.state.far_host = Some(FarHost::reached_by("studio".into(), None));
+        bench.sync();
+        let hint = bench.panel.delivery.hint;
+        assert!(!bench.tree.is_hidden(hint));
+        assert_eq!(bench.label(hint), no_panes_of("studio"));
+        let told = [Action::Notice(no_panes_of("studio"))];
+        assert_eq!(bench.press(bench.panel.delivery.menu), told);
+        assert_eq!(bench.letters.borrow().started, 0);
+        assert!(!bench.tree.is_enabled(bench.panel.delivery.send));
+        let copied = [Action::Copy("本文".into())];
+        assert_eq!(bench.press(bench.panel.delivery.copy), copied);
     }
 
     #[test]

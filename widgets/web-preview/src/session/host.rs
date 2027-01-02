@@ -1790,7 +1790,7 @@ impl Worker {
             } => {
                 self.last_message = Instant::now();
                 if origin == Origin::Cli {
-                    self.state.board.used_from_the_shell(self.last_message);
+                    self.state.board.start_the_lease(self.last_message);
                 }
                 let is_a_freeze = matches!(request.inside(), Request::Freeze);
                 self.on_request(request, origin, answer);
@@ -1867,7 +1867,7 @@ impl Worker {
         }
         self.state.drop_a_picture_nobody_watches();
         let board = &self.state.board;
-        if !has_turned && !board.was_used_from_the_shell_within(self.lease) {
+        if !has_turned && !board.is_within(self.lease) {
             self.end(reason, None);
         }
     }
@@ -2699,6 +2699,10 @@ impl Session for Host {
     fn detach(&self, window: u64) {
         self.board.dismiss(window);
         self.unwatch(window);
+    }
+
+    fn expect_a_window_to_come_back(&self) {
+        self.board.start_the_lease(Instant::now());
     }
 
     fn ended(&self) -> Option<String> {
@@ -3667,6 +3671,7 @@ mod tests {
                 id,
                 protocol_version: PROTOCOL_VERSION,
                 request,
+                comes_back_after_a_cut: false,
             };
             write_message(&mut &self.0, &message, &[]).unwrap();
             loop {

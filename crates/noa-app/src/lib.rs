@@ -86,6 +86,8 @@ mod macos_overlay;
 )]
 mod macos_window;
 mod memory;
+pub mod mirror;
+pub mod mirror_sync;
 mod mouse;
 mod notification;
 #[cfg(target_os = "macos")]
@@ -94,6 +96,8 @@ mod process_monitor;
 mod program_resume;
 mod record_view;
 mod remote_attach;
+mod remote_cli;
+mod remote_files;
 mod scrollback_crypt;
 mod scrollback_persist;
 mod search_prompt;
@@ -120,8 +124,12 @@ mod theme_favorites;
 mod theme_settings;
 mod timeline;
 mod widget;
+#[cfg(not(target_os = "macos"))]
+mod x11_window;
 
 pub use app::AppConfig;
+#[doc(hidden)]
+pub use app::{mirror_windows, serve_windows};
 pub use app_actions::BuildInfo;
 pub use cli::{CliAction, Invocation, parse_invocation, run_action, unknown_action_message};
 pub use commands::{AppCommand, FontSizeAction, SearchAction, TerminalAction, ViewportScroll};

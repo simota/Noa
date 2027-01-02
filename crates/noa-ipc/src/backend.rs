@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use crate::AttachOutputSender;
 use crate::error::IpcError;
-use crate::protocol::{Panel, Row, SpawnParams, SplitDirection, TextSource};
+use crate::files::HostFiles;
+use crate::history::{HistoryAnswer, HistoryPosition};
+use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
+use crate::protocol::{PaneColors, Panel, Row, SpawnParams, SplitDirection, TextSource};
 use crate::timeline::{TimelineCall, TimelineError};
 use crate::widget::{WidgetCall, WidgetError};
 
@@ -34,6 +37,31 @@ pub enum SpawnTarget {
     /// this Noa's `+ctl board --of self`, labelled `board:<its IPC id>`
     /// (agent-orchestration D20).
     BoardTab { window: Option<WindowRef> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachSeed {
+    pub bytes: Vec<u8>,
+    pub history: Option<HistoryPosition>,
+}
+
+impl From<Vec<u8>> for AttachSeed {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            history: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reseed {
+    Seed {
+        seed: AttachSeed,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalIsInsideASequenceNoSeedCarries,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +116,14 @@ pub trait IpcBackend: Send + Sync + 'static {
         row_count: u64,
     ) -> Result<GridResult, IpcError>;
 
+    fn get_history(
+        &self,
+        _pane: PaneRef,
+        _before: HistoryPosition,
+    ) -> Result<HistoryAnswer, IpcError> {
+        Err(IpcError::Unsupported("get_history"))
+    }
+
     /// `paste`: `true` sends `text` through the bracketed-paste-aware
     /// encoding (the default); `false` writes `text`'s UTF-8 bytes to the
     /// pty as-is (see [`crate::protocol::SendTextParams::paste`]).
@@ -133,19 +169,28 @@ pub trait IpcBackend: Send + Sync + 'static {
     /// Atomically registers `output` as the pane's raw PTY tap and snapshots
     /// the synthetic VT seed. The application implementation must perform
     /// both operations under one terminal lock acquisition. This method must
-    /// return before any WebSocket write occurs.
+    /// return before any WebSocket write occurs. It can run after the lease
+    /// moved on, so it must refuse a `generation` lower than the registered
+    /// one, or one that [`Self::detach_attach`] ended.
     fn open_attach(
         &self,
         _pane: PaneRef,
         _generation: u64,
         _output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         Err(IpcError::Unsupported("open_attach"))
+    }
+
+    /// Takes a fresh seed and calls [`AttachOutputSender::resume_after_seed`]
+    /// under one terminal lock acquisition, like [`Self::open_attach`].
+    fn reseed_attach(&self, _pane: PaneRef, _generation: u64) -> Result<Reseed, IpcError> {
+        Err(IpcError::Unsupported("reseed_attach"))
     }
 
     /// Delivers one raw binary client frame to the attached pane's PTY input
     /// path. The generation prevents a stale socket from writing into a newer
-    /// attach lease.
+    /// attach lease. [`IpcError::NotReady`]: the pane has no room for the
+    /// frame yet, so none of it was written.
     fn write_attach(
         &self,
         _pane: PaneRef,
@@ -155,15 +200,64 @@ pub trait IpcBackend: Send + Sync + 'static {
         Err(IpcError::Unsupported("write_attach"))
     }
 
-    /// Releases application-owned tap/input state for one generation. The
-    /// default is intentionally idempotent so legacy backends stay compatible.
+    /// Releases application-owned tap/input state for `generation` and every
+    /// older one: of two takeovers in a row, the later may be reported first.
+    /// The default is intentionally idempotent so legacy backends stay
+    /// compatible.
     fn detach_attach(&self, _pane: PaneRef, _generation: u64) -> Result<(), IpcError> {
         Ok(())
     }
 
-    /// Applies grid-first remote resize for an attached pane.
-    fn resize_pane(&self, _pane: PaneRef, _cols: u16, _rows: u16) -> Result<(), IpcError> {
+    /// A takeover gave the pane to `successor`: every older generation ends as
+    /// in [`Self::detach_attach`], and its input that the PTY has not accepted
+    /// is dropped, which a plain detach leaves queued.
+    fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        self.detach_attach(pane, successor - 1)
+    }
+
+    /// Applies grid-first remote resize for an attached pane. A backend that
+    /// queues it compares `generation` when it applies the size: the lease
+    /// may have ended since.
+    fn resize_pane(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<(), IpcError> {
         Err(IpcError::Unsupported("resize_pane"))
+    }
+
+    fn take_asks(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        _colors: PaneColors,
+    ) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("take_asks"))
+    }
+
+    fn home_dir(&self) -> Option<String> {
+        None
+    }
+
+    /// Called when a client's `noa.hello` is accepted, before the reply; the
+    /// server drops the result when that client's connection ends.
+    fn open_session(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        Err(IpcError::Unsupported("list_windows"))
+    }
+
+    fn apply_layout(
+        &self,
+        _window_group: WindowRef,
+        _expected_revision: Option<u64>,
+        _change: LayoutChange,
+    ) -> Result<LayoutApplied, IpcError> {
+        Err(IpcError::Unsupported("apply_layout"))
     }
 
     /// One parsed `noa.timeline.*` request (`docs/specs/board-timeline.md`
@@ -177,6 +271,10 @@ pub trait IpcBackend: Send + Sync + 'static {
     /// Repository widgets are owned by a service independent of the GUI loop.
     fn widget(&self, _call: WidgetCall) -> Result<serde_json::Value, WidgetError> {
         Err(WidgetError::unsupported())
+    }
+
+    fn open_files(&self) -> Option<Box<dyn HostFiles>> {
+        None
     }
 
     /// Capabilities this backend adds to `noa.hello` after the server's own

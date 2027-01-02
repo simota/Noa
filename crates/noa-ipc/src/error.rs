@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::layout::ClosingPane;
+
 /// A JSON-RPC error code. Standard `-326xx` range for parse/protocol
 /// errors, `-3200x` implementation-defined range for noa-specific failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +52,10 @@ pub enum ErrorCode {
     WidgetConflict,
     /// A repository widget instance or definition is unknown.
     WidgetNotFound,
+    StaleRevision,
+    HostBusy,
+    LastPane,
+    ProgramsRunning,
     Internal,
 }
 
@@ -81,6 +87,10 @@ impl ErrorCode {
             ErrorCode::Unsupported => -32018,
             ErrorCode::WidgetConflict => -32019,
             ErrorCode::WidgetNotFound => -32020,
+            ErrorCode::StaleRevision => -32021,
+            ErrorCode::HostBusy => -32022,
+            ErrorCode::LastPane => -32023,
+            ErrorCode::ProgramsRunning => -32024,
         }
     }
 }
@@ -131,6 +141,14 @@ pub enum IpcError {
     /// the message.
     #[error("{0}")]
     LimitReached(String),
+    #[error("stale revision; the window is at revision {current}")]
+    StaleRevision { current: u64 },
+    #[error("busy: something is open at the host")]
+    HostBusy,
+    #[error("last pane: nothing else would stay open at the host")]
+    LastPane,
+    #[error("the close needs a confirmation of every pane that ends with it")]
+    ProgramsRunning { panes: Vec<ClosingPane> },
 }
 
 impl IpcError {
@@ -145,6 +163,10 @@ impl IpcError {
             IpcError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
             IpcError::NotReady(_) => ErrorCode::NotReady,
             IpcError::LimitReached(_) => ErrorCode::LimitReached,
+            IpcError::StaleRevision { .. } => ErrorCode::StaleRevision,
+            IpcError::HostBusy => ErrorCode::HostBusy,
+            IpcError::LastPane => ErrorCode::LastPane,
+            IpcError::ProgramsRunning { .. } => ErrorCode::ProgramsRunning,
         }
     }
 }

@@ -33,7 +33,11 @@ impl App {
         window_id: WindowId,
         source: PaneId,
         target: PaneId,
+        focus: HostFocus,
     ) -> bool {
+        if self.move_pane_on_host((window_id, source), (window_id, target), PaneZone::Center) {
+            return false;
+        }
         let window = {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return false;
@@ -42,22 +46,7 @@ impl App {
             if !outcome.swapped {
                 return false;
             }
-            state.set_zoom_instant(outcome.zoomed);
-            // P1 audit (pane-dnd review round 7): a drag can start from a
-            // pane other than the tab's currently focused one (the pointer
-            // just needs to be over *some* pane to claim the drag), so this
-            // commit can silently hand focus to `source` away from whichever
-            // pane the user was actually composing in — without going
-            // through `focus_pane`'s IME-safe discard. Same coherence hazard
-            // as `App::move_pane_to_tab_at`'s cross-tab P1 fix, just within one
-            // tab instead of across two.
-            let losing_focus = state.focused_pane;
-            if losing_focus != source {
-                let losing_preedit = state.end_pane_preedit(losing_focus);
-                split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
-            }
-            state.focused_pane = source;
-            state.last_mouse_pane = Some(source);
+            state.settle_focus(focus, source);
             state.window.clone()
         };
         self.relayout_and_resize_window(window_id);
@@ -83,7 +72,12 @@ impl App {
         source: PaneId,
         target: PaneId,
         direction: Direction,
+        focus: HostFocus,
     ) -> bool {
+        let zone = PaneZone::Edge(direction);
+        if self.move_pane_on_host((window_id, source), (window_id, target), zone) {
+            return false;
+        }
         let window = {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return false;
@@ -107,20 +101,7 @@ impl App {
             if outcome.move_result.is_err() {
                 return false;
             }
-            state.set_zoom_instant(outcome.zoomed);
-            // P1 audit (pane-dnd review round 7): same hazard as
-            // `commit_pane_swap` above — `source` need not be the tab's
-            // currently focused pane, so this unconditional focus hand-off
-            // can steal focus from a differently-focused, actively
-            // composing pane without going through `focus_pane`'s IME-safe
-            // discard.
-            let losing_focus = state.focused_pane;
-            if losing_focus != source {
-                let losing_preedit = state.end_pane_preedit(losing_focus);
-                split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
-            }
-            state.focused_pane = source;
-            state.last_mouse_pane = Some(source);
+            state.settle_focus(focus, source);
             state.window.clone()
         };
         self.relayout_and_resize_window(window_id);

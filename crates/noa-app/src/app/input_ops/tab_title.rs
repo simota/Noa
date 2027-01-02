@@ -19,9 +19,9 @@ impl App {
         let Some(state) = self.windows.get(&window_id) else {
             return;
         };
-        let buffer = state
-            .title_override
-            .clone()
+        let buffer = self
+            .title_on_the_host(window_id)
+            .or_else(|| state.title_override.clone())
             .unwrap_or_else(|| state.title.clone());
         self.tab_title_prompt = Some(TabTitlePromptSession { window_id, buffer });
         state.window.request_redraw();
@@ -38,16 +38,16 @@ impl App {
                 let Some(session) = self.tab_title_prompt.take() else {
                     return;
                 };
-                let title = session.buffer.trim().to_string();
+                let title = session.buffer.trim();
+                if self.set_title_on_host(session.window_id, title) {
+                    self.request_window_redraw(session.window_id);
+                    return;
+                }
                 if let Some(state) = self.windows.get_mut(&session.window_id) {
-                    state.title_override = (!title.is_empty()).then_some(title);
+                    state.title_override = (!title.is_empty()).then(|| title.to_string());
                     state.window.request_redraw();
                 }
-                // Manual titles persist across relaunch (REQ-TTL-10).
-                self.persist_session();
-                self.request_overview_redraw();
-                // The sidebar's cards show the tab title too.
-                self.request_sidebar_redraw();
+                self.keep_and_show_tab_titles();
             }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(session) = self.tab_title_prompt.as_mut() {
@@ -70,6 +70,23 @@ impl App {
                 self.push_tab_title_prompt_text(text);
             }
         }
+    }
+
+    pub(in crate::app) fn set_tab_title(&mut self, window_id: WindowId, title: &str) {
+        let title = title.trim();
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.title_override = (!title.is_empty()).then(|| title.to_string());
+            state.window.request_redraw();
+        }
+        self.keep_and_show_tab_titles();
+    }
+
+    fn keep_and_show_tab_titles(&mut self) {
+        // Manual titles persist across relaunch (REQ-TTL-10).
+        self.persist_session();
+        self.request_overview_redraw();
+        // The sidebar's cards show the tab title too.
+        self.request_sidebar_redraw();
     }
 
     /// Append printable text to the open prompt buffer (typed keys and

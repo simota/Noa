@@ -106,6 +106,10 @@ impl App {
             let Some(surface) = state.surfaces.get_mut(&pane_id) else {
                 continue;
             };
+            let dimming = surface.update_dimming();
+            if dimming.has_changed {
+                state.renderer.invalidate_pane(render_pane_id(pane_id));
+            }
             let mut term = surface.terminal.lock();
             // Read while the lock is held; the record-region validity check
             // below runs after it is released.
@@ -172,6 +176,7 @@ impl App {
                     }
                 }
             };
+            dimming.apply_to(&mut snapshot);
             snapshot.focused =
                 pane_owns_keyboard_focus(window_id, pane_id, self.os_focused, state.focused_pane);
             snapshot.cursor_blink_visible = self.cursor_blink_visible;
@@ -425,10 +430,13 @@ impl App {
                 // A remote pane's cwd/process aren't tracked locally; the
                 // remote `tab_title` helper carries its own fallback, so the
                 // dynamic path stays out of it (pass `None`).
-                let remote_state = remote.state.lock().clone();
+                let shown = remote.shown_state();
+                if let Some(mirror) = &state.mirror {
+                    return Some(mirror.window_title(title_override, &shown));
+                }
                 let term = surface.terminal.lock();
                 let remote_title =
-                    crate::remote_attach::tab_title(&remote.identity, &remote_state, &term.title);
+                    crate::remote_attach::tab_title(&remote.identity, shown, &term.title);
                 resolved_tab_title(title_override, &remote_title, None, None, None)
             }
             SurfaceTransport::Local(_) => {
@@ -472,6 +480,7 @@ impl App {
         let copy_mode_pane = self.copy_mode_pane_for_redraw(window_id);
         let padding = self.padding;
         let overlay_panel = self.quick_terminal_overlay_panel_rect(window_id);
+        let pane_bounds = self.window_pane_bounds(window_id);
         // scratch-terminal kaizen item 4: resolved up front for the same
         // reason as `padding`/`sidebar_model` above — `state`/`gpu` are
         // borrowed mutably below, so this can't be read inline at the
@@ -507,6 +516,7 @@ impl App {
             });
         let send_selection_picker_card = self.send_selection_picker_snapshot(window_id);
         let remote_ui_card = self.remote_ui_snapshot(window_id);
+        let approval_area = self.approval_area(window_id);
         // Same for the theme-settings overlay: its own modal card, mutually
         // exclusive with the palette (R-3) so only one of the two is ever
         // `Some` here.
@@ -725,6 +735,10 @@ impl App {
                 );
                 continue;
             };
+            let dimming = surface.update_dimming();
+            if dimming.has_changed {
+                state.renderer.invalidate_pane(render_pane_id(pane_id));
+            }
             let mut term = surface.terminal.lock();
             // Read while the lock is held; the record-region validity check
             // below runs after it is released.
@@ -880,6 +894,7 @@ impl App {
             // An open search prompt also hollows the cursor: keystrokes go to
             // the prompt, not the shell, so the pane must not read as
             // type-able while the prompt has the keyboard.
+            dimming.apply_to(&mut snapshot);
             snapshot.focused =
                 pane_owns_keyboard_focus(window_id, pane_id, self.os_focused, state.focused_pane)
                     && snapshot.search_prompt.is_none();
@@ -1134,6 +1149,25 @@ impl App {
                 state.window.scale_factor() as f32,
             );
         }
+        let moving_divider = state
+            .active_split_drag
+            .as_ref()
+            .filter(|_| state.mirror.is_some())
+            .zip(state.last_mouse_point)
+            .and_then(|(drag, point)| drag.divider_at(point));
+        if let Some(line) = moving_divider {
+            let surface_size = PixelSize {
+                w: state.surface_config.width,
+                h: state.surface_config.height,
+            };
+            sidebar::draw_moving_divider(
+                gpu,
+                state.surface_config.format,
+                &view,
+                surface_size,
+                line,
+            );
+        }
         // Composite the session sidebar over the reserved left inset (FR-2/FR-5),
         // after the panes so it isn't overdrawn. The pane area was already inset
         // by `relayout_and_resize_window`, so this fills that band.
@@ -1187,6 +1221,9 @@ impl App {
                     let r = render_pane_rect(*rect);
                     crate::macos_overlay::PaneRectPt::from_px(r.x, r.y, r.w, r.h, scale)
                 });
+            let approval_rect = approval_area.map(|area| {
+                crate::macos_overlay::PaneRectPt::from_px(area.x, area.y, area.w, area.h, scale)
+            });
             let had_modal = state.native_overlays.has_modal();
             let has_modal = focused_rect.is_some()
                 && (palette_card.is_some()
@@ -1206,7 +1243,9 @@ impl App {
                     .as_ref()
                     .or(send_selection_picker_card.as_ref())
                     .or(remote_ui_card.as_ref())
-                    .and_then(|(snap, _)| focused_rect.map(|r| (snap, r))),
+                    .and_then(|(snap, _)| {
+                        focused_rect.map(|focused| (snap, approval_rect.unwrap_or(focused)))
+                    }),
                 &colors,
             );
             crate::macos_overlay::sync_theme_settings(
@@ -1277,10 +1316,31 @@ impl App {
                     super::scratch_terminal::scratch_terminal_home_dir(),
                 )
             });
-            crate::macos_overlay::sync_scratch_badge(
+            let operating_notice = state.operating_side.notice();
+            let to_points = |area: PaneRectApp| {
+                crate::macos_overlay::PaneRectPt::from_px(area.x, area.y, area.w, area.h, scale)
+            };
+            let scratch_badge = scratch_badge_text.as_deref().map(|text| {
+                let window = &state.surface_config;
+                crate::macos_overlay::TopBadge {
+                    text,
+                    accented_chars: super::scratch_terminal::SCRATCH_TERMINAL_LABEL_PREFIX.len(),
+                    area: to_points(PaneRectApp::new(0, 0, window.width, window.height)),
+                }
+            });
+            let device = state.operating_side.operator().map(ToString::to_string);
+            let operator_badge = operating_notice
+                .as_deref()
+                .zip(device)
+                .map(|(text, device)| crate::macos_overlay::TopBadge {
+                    text,
+                    accented_chars: device.len(),
+                    area: to_points(pane_bounds),
+                });
+            crate::macos_overlay::sync_top_badge(
                 &state.window,
                 &mut state.native_overlays,
-                scratch_badge_text.as_deref(),
+                scratch_badge.or(operator_badge).as_ref(),
                 &colors,
             );
             state.native_overlays.child_exited_hovered = child_exited_hovered;
@@ -1366,6 +1426,14 @@ impl App {
             };
             let fade = crate::anim::Tween::new(*opened_at, crate::anim::DUR_FAST);
             let now = Instant::now();
+            let metrics = gpu.fonts.get(state.font_px).metrics();
+            let (rect, cols, rows) = match approval_area {
+                Some(area) => {
+                    let grid = grid_size_for_pane_rect(area, metrics, padding);
+                    (render_pane_rect(area), grid.cols, grid.rows)
+                }
+                None => (render_pane_rect(*rect), snapshot.cols, snapshot.rows_n),
+            };
             sidebar::draw_command_palette_card(
                 gpu,
                 state.font_px,
@@ -1373,9 +1441,9 @@ impl App {
                 &view,
                 surface_size,
                 remote,
-                render_pane_rect(*rect),
-                snapshot.cols,
-                snapshot.rows_n,
+                rect,
+                cols,
+                rows,
                 padding,
                 state.window.scale_factor() as f32,
                 fade.progress(now),
@@ -1544,6 +1612,25 @@ impl App {
         // resize toast and the visual-bell flash (both expire via
         // `tick_transient_overlays`).
         let now = Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        if let Some(notice) = state.operating_side.notice() {
+            let surface_size = PixelSize {
+                w: state.surface_config.width,
+                h: state.surface_config.height,
+            };
+            let top_edge = PaneRectApp::new(pane_bounds.x, pane_bounds.y, pane_bounds.w, 0);
+            sidebar::draw_toast_card(
+                gpu,
+                state.font_px,
+                state.surface_config.format,
+                &view,
+                surface_size,
+                top_edge,
+                &notice,
+                crate::macos_overlay::ToastTone::Notice,
+                state.window.scale_factor() as f32,
+            );
+        }
         #[cfg(not(target_os = "macos"))]
         if let Some(toast) = state.resize_overlay.as_ref()
             && now < toast.until

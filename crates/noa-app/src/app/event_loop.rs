@@ -183,6 +183,8 @@ impl ApplicationHandler<UserEvent> for App {
         // later resume can't double-register, independent of the windows check.
         self.install_applescript_if_needed();
         self.install_ipc_server_if_needed();
+        self.follow_remote_host_settings();
+        self.follow_remote_viewer_settings();
         if !self.windows.is_empty() {
             return;
         }
@@ -205,6 +207,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let remote_host = self.remote_host.quit();
+        let remote_viewer = self.remote_viewer.quit();
         // Release Secure Keyboard Entry if we still hold it, so the process
         // never leaves the process-global switch enabled for the rest of the
         // system after quitting.
@@ -220,6 +224,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.capture_scrollback_snapshots(false);
         self.persist_session();
         self.shutdown_remote_requests();
+        remote_host.wait();
+        remote_viewer.wait();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -246,6 +252,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let crate::session_store::SessionDelta::Bell { id } = &delta {
                     let window_id = WindowId::from(id.window_id.0);
                     if self.windows.contains_key(&window_id)
+                        && self.posts_notices_of(*id)
                         && crate::notification::should_ring_audible_bell(
                             self.config.audible_bell,
                             self.config.audible_bell_when_unfocused,
@@ -371,7 +378,14 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(window_id) = self.resolve_pane_window(window_id, pane_id) else {
                     return;
                 };
-                if crate::notification::should_notify(self.os_focused, window_id) {
+                let id = Self::session_card_id(window_id, pane_id);
+                if self.posts_notices_of(id)
+                    && crate::notification::should_notify(self.os_focused, window_id)
+                {
+                    let title = crate::notification::title_from(
+                        self.mirror_device(window_id),
+                        title.as_deref(),
+                    );
                     crate::notification::post_notification(title.as_deref(), &body);
                     // macOS's post already bounced the Dock; elsewhere mark
                     // the window urgent so the taskbar/dock highlights it.
@@ -379,9 +393,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_window_attention(window_id);
                 }
                 // Desktop alerts are window-scoped; unread state is pane-scoped.
-                self.apply_session_delta(crate::session_store::SessionDelta::Attention {
-                    id: Self::session_card_id(window_id, pane_id),
-                });
+                self.apply_session_delta(crate::session_store::SessionDelta::Attention { id });
             }
             UserEvent::TextPanelInput {
                 window_id,
@@ -486,6 +498,20 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteRequestCompleted { request_id } => {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
+            UserEvent::RemoteListIsOld { window_id, pane_id } => {
+                self.read_the_remote_list_again(event_loop, window_id, pane_id)
+            }
+            UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
+            UserEvent::RemoteViewer(event) => self.on_remote_viewer_event(event),
+            UserEvent::HostFile(event) => self.on_host_file_event(event),
+            UserEvent::MirrorHeard => self.on_mirror_heard(event_loop),
+            UserEvent::HostTransferEnded {
+                window_id,
+                pane_id,
+                transfer,
+                outcome,
+            } => self.on_host_transfer_ended(window_id, pane_id, transfer, outcome),
+            UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.
@@ -630,6 +656,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "macos")]
         self.sync_macos_close_menu_label();
         self.install_global_hotkey_if_needed();
+        let native_mirror_close_deadline = self.tick_native_mirror_closes(event_loop);
         // Keep the AppleScript snapshot fresh for synchronous property reads
         // (a no-op when the bridge was never installed).
         self.sync_applescript_snapshot();
@@ -682,6 +709,10 @@ impl ApplicationHandler<UserEvent> for App {
         let permission_panel_deadline = self.tick_permission_panel();
         #[cfg(not(target_os = "macos"))]
         let permission_panel_deadline: Option<Instant> = None;
+        let held_remote_request_deadline = self.tick_held_remote_requests();
+        let remote_layout_deadline = self.sync_remote_layout();
+        let mirror_divider_deadline = self.tick_mirror_dividers();
+        let host_transfer_deadline = self.tick_host_transfers();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -701,6 +732,11 @@ impl ApplicationHandler<UserEvent> for App {
             scrollback_checkpoint_deadline,
             split_zoom_deadline,
             permission_panel_deadline,
+            held_remote_request_deadline,
+            remote_layout_deadline,
+            native_mirror_close_deadline,
+            mirror_divider_deadline,
+            host_transfer_deadline,
         ]
         .into_iter()
         .flatten()
@@ -869,7 +905,7 @@ impl App {
             WindowEvent::CloseRequested
                 if self.window_tab_hosting(window_id) == Some(sidebar::TabHosting::Native) =>
             {
-                self.request_close_tab(event_loop, window_id)
+                self.request_close_native_tab(event_loop, window_id)
             }
             WindowEvent::CloseRequested => self.request_close_window_of(event_loop, window_id),
             WindowEvent::RedrawRequested => self.redraw(window_id),
@@ -1410,6 +1446,15 @@ impl App {
                 ) {
                     return;
                 }
+                if pressed
+                    && !closes_held_pane_exempt(&event.logical_key, self.modifiers)
+                    && let Some((pane_id, holder)) = self.held_focused_pane(window_id)
+                {
+                    if !event.repeat {
+                        self.ask_to_take_over(window_id, pane_id, &holder);
+                    }
+                    return;
+                }
                 let (
                     app_cursor_keys,
                     app_keypad,
@@ -1442,6 +1487,9 @@ impl App {
                     self.end_copy_mode_for_window(window_id);
                 }
                 if let Some(bytes) = bytes {
+                    if pressed && !closes_held_pane_exempt(&event.logical_key, self.modifiers) {
+                        self.take_tab_back(window_id);
+                    }
                     if pressed {
                         // A later pty-bound repeat/press for the same physical
                         // key supersedes an older copy-mode-consumed press;
@@ -1456,7 +1504,28 @@ impl App {
                     // behavior).
                     self.mark_focused_pane_user_input(window_id);
                     self.snap_focused_viewport_to_bottom(window_id);
-                    self.write_pty_bytes(window_id, bytes);
+                    let pressed_byte = pressed
+                        .then(|| {
+                            host_transfers::byte_of_key(&bytes, self.modifiers, || {
+                                input::encode_key_with_modes(
+                                    &event.logical_key,
+                                    Some(&unmodified_key),
+                                    Some(event.physical_key),
+                                    event.text.as_deref(),
+                                    self.modifiers,
+                                    alt_sends_esc,
+                                    false,
+                                    false,
+                                    0,
+                                    false,
+                                    false,
+                                    true,
+                                    event.repeat,
+                                )
+                            })
+                        })
+                        .flatten();
+                    self.type_key(window_id, event.physical_key, pressed_byte, bytes);
                 }
             }
             _ => {}
@@ -1480,6 +1549,13 @@ impl App {
                 .window
                 .request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
+    }
+
+    pub(super) fn posts_notices_of(&self, id: SessionCardId) -> bool {
+        self.windows
+            .get(&WindowId::from(id.window_id.0))
+            .and_then(|state| state.surfaces.get(&id.pane_id))
+            .is_none_or(Surface::posts_notices)
     }
 
     fn agent_bell_will_bounce_dock(&self, id: SessionCardId) -> bool {
@@ -2133,11 +2209,16 @@ impl App {
                     // Without a hovered link this falls through to the
                     // existing click handling below.
                     if let Some(target) = self.open_hovered_link(window_id) {
+                        self.take_tab_back(window_id);
                         if let Some(state) = self.windows.get_mut(&window_id) {
                             state.link_click_in_flight = true;
                         }
                         match target {
                             LinkTarget::Uri(uri) => link_open::open_uri(&uri),
+                            LinkTarget::OnDevice(device, url) => {
+                                self.remote_viewer.open_link(device, url);
+                            }
+                            LinkTarget::HostFile(link) => self.open_host_file(window_id, link),
                             LinkTarget::FileUri(path) => {
                                 if self.modifiers.alt_key() {
                                     self.open_file_preview(window_id, path, None);
@@ -2202,6 +2283,17 @@ impl App {
                     }
                 }
             }
+        }
+
+        if state == ElementState::Pressed
+            && scripted.is_none()
+            && self.take_tab_back(window_id)
+            && let Some(position) = self
+                .windows
+                .get(&window_id)
+                .and_then(|tab| tab.last_mouse_physical_position)
+        {
+            self.on_cursor_moved(window_id, position);
         }
 
         let pane_id = self.windows.get(&window_id).map(|tab| {
@@ -2539,6 +2631,17 @@ impl App {
             return;
         }
 
+        if ime_event_types_text(&event)
+            && let Some((pane_id, holder)) = self.held_focused_pane(window_id)
+        {
+            self.ask_to_take_over(window_id, pane_id, &holder);
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.end_pane_preedit(pane_id);
+                split_ops::reset_ime_for_focus_switch(&state.window, true);
+            }
+            return;
+        }
+
         let pane_id = self.windows.get(&window_id).map(|state| state.focused_pane);
         let bytes = self
             .windows
@@ -2555,10 +2658,11 @@ impl App {
             if Self::ime_commit_should_end_copy_mode(false, &event, true) {
                 self.end_copy_mode_for_window(window_id);
             }
+            self.take_tab_back(window_id);
             // Committed IME text follows the prompt like typed keys do.
             self.mark_pane_user_input(window_id, pane_id);
             self.snap_focused_viewport_to_bottom(window_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
+            self.type_into_pane(window_id, pane_id, bytes);
         }
 
         // Pre-edit changes (Preedit/Enabled/Disabled) write no pty bytes and so

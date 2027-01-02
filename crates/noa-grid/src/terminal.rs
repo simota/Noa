@@ -13,7 +13,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::cell::{Hyperlink, HyperlinkId};
+use crate::cell::{Cell, Hyperlink, HyperlinkId, Row};
 use crate::charset::CharsetState;
 use crate::cursor::CursorStyle;
 use crate::kitty::ImageStore;
@@ -26,7 +26,7 @@ use crate::osc::{
 use crate::screen::Screen;
 use crate::search::SearchMatch;
 use crate::selection::SelectionPoint;
-use crate::snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};
+use crate::snapshot::{HistoryPage, HistoryRows, ScrollbackSnapshot, ScrollbackSnapshotInput};
 use noa_core::{GridSize, Point};
 use noa_vt::{EraseDisplay, SgrAttr};
 
@@ -56,6 +56,22 @@ const _: () = assert!(HYPERLINK_REGISTRY_CAP < u16::MAX as usize);
 /// trimmed history are useless (`scroll_to_prompt` skips them), so those are
 /// pruned first; if every mark is still reachable, the oldest is evicted.
 pub(crate) const SHELL_MARK_CAP: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryPosition {
+    space: u64,
+    live_top: usize,
+}
+
+impl HistoryPosition {
+    pub const fn space(self) -> u64 {
+        self.space
+    }
+
+    pub const fn live_top(self) -> usize {
+        self.live_top
+    }
+}
 
 pub struct Terminal {
     pub primary: Screen,
@@ -119,6 +135,7 @@ pub struct Terminal {
     pub shell_marks: VecDeque<ShellIntegrationMark>,
     /// Dynamic colors set through safe OSC 4/10/11/12 sequences.
     pub colors: TerminalColors,
+    answer_colors: Option<Arc<crate::AnswerColors>>,
     /// Policy for OSC 52 clipboard writes/queries.
     pub osc52_policy: Osc52Policy,
     /// Whether DECRQCRA may report screen checksums, and XTCHECKSUM change
@@ -146,6 +163,7 @@ pub struct Terminal {
     /// Unknown visibility counts as visible; see [`Terminal::set_visible`].
     visible: bool,
     pub size: GridSize,
+    keeps_view_on_resize: bool,
     /// Bytes the terminal must write back to the pty (query replies).
     pub pending_writes: Vec<u8>,
     /// Whether [`Self::take_pending_writes`] may return terminal-generated
@@ -164,6 +182,7 @@ pub struct Terminal {
     pending_kitty_clipboard: Vec<crate::kitty_clipboard::KittyClipboardRequest>,
     /// OSC 5522 grants and the open write transaction.
     kitty_clipboard: crate::kitty_clipboard::KittyClipboardState,
+    serves_clipboard: bool,
     /// `clipboard-write-limit-bytes` for OSC 5522 writes (`None`: unlimited).
     /// A write takes the value in effect when it begins.
     pub kitty_clipboard_write_limit: Option<usize>,
@@ -284,6 +303,7 @@ impl Terminal {
             hyperlink_hasher: RandomState::new(),
             shell_marks: VecDeque::new(),
             colors: TerminalColors::default(),
+            answer_colors: None,
             osc52_policy: Osc52Policy::default(),
             title_report: false,
             word_boundaries: crate::WordBoundaries::default(),
@@ -295,12 +315,14 @@ impl Terminal {
             modify_other_keys_2: false,
             visible: true,
             size,
+            keeps_view_on_resize: false,
             pending_writes: Vec::new(),
             reply_writes_enabled: true,
             pending_clipboard_writes: Vec::new(),
             pending_clipboard_reads: Vec::new(),
             pending_kitty_clipboard: Vec::new(),
             kitty_clipboard: Default::default(),
+            serves_clipboard: true,
             kitty_clipboard_write_limit: Some(64 * 1024 * 1024),
             pending_notifications: VecDeque::new(),
             pending_agent_status: None,
@@ -361,6 +383,9 @@ impl Terminal {
     /// program output (`false`, the default); see [`Self::synthetic_seed`].
     pub fn set_seed_input(&mut self, seed: bool) {
         self.seed_input = seed;
+        if seed {
+            self.kitty_clipboard.abandon_write();
+        }
     }
 
     /// Map a printed character through the active character set and
@@ -664,15 +689,29 @@ impl Terminal {
     /// being replayed as VT input, so nothing in the snapshot can move the
     /// cursor, change the title, or otherwise act on the live session.
     pub fn restore_scrollback_snapshot(&mut self, snapshot: ScrollbackSnapshot) -> usize {
+        if snapshot.rows.is_empty() {
+            return 0;
+        }
+
+        let rows = self.rows_with_registered_links(snapshot);
+        let old_live_top = self.primary.live_area_abs_top();
+        let inserted = self.primary.prepend_row_history(rows);
+        let row_number_shift = self.primary.live_area_abs_top() - old_live_top;
+        if row_number_shift > 0 {
+            self.invalidate_grid_coordinate_space();
+            for mark in &mut self.shell_marks {
+                mark.point.y += row_number_shift;
+            }
+        }
+        inserted
+    }
+
+    fn rows_with_registered_links(&mut self, snapshot: ScrollbackSnapshot) -> Vec<Row> {
         let ScrollbackSnapshot {
             mut rows,
             hyperlinks,
             ..
         } = snapshot;
-        if rows.is_empty() {
-            return 0;
-        }
-
         // Unconditional, including for an empty table: skipping the pass would
         // leave any surviving id pointing into *this* terminal's registry,
         // where it names an unrelated URI.
@@ -687,15 +726,70 @@ impl Terminal {
                 }
             }
         }
+        rows
+    }
 
-        let inserted = self.primary.prepend_row_history(rows);
-        if inserted > 0 {
-            self.invalidate_grid_coordinate_space();
-            for mark in &mut self.shell_marks {
-                mark.point.y = mark.point.y.saturating_add(inserted);
-            }
+    pub fn history_position(&self) -> HistoryPosition {
+        HistoryPosition {
+            space: self.primary.history_space(),
+            live_top: self.primary.live_area_abs_top(),
         }
-        inserted
+    }
+
+    pub fn history_row_limit(&self) -> usize {
+        self.primary.history_row_limit()
+    }
+
+    pub fn history_page(&self, space: u64, end: usize, max_bytes: usize) -> HistoryPage {
+        if space != self.primary.history_space() {
+            return HistoryPage::OtherSpace;
+        }
+        let rows = self.primary.history_rows_before(end, max_bytes);
+        if rows.is_empty() {
+            return HistoryPage::NothingOlder;
+        }
+        HistoryPage::Rows(HistoryRows {
+            end: end.min(self.primary.live_area_abs_top()),
+            rows,
+            cols: self.primary.cols,
+            hyperlinks: self.hyperlinks.clone(),
+            max_bytes,
+        })
+    }
+
+    pub fn insert_history_before(
+        &mut self,
+        position: HistoryPosition,
+        oldest_page_first: Vec<ScrollbackSnapshot>,
+    ) -> Option<usize> {
+        let cols = usize::from(self.primary.cols);
+        let has_other_width = |page: &ScrollbackSnapshot| {
+            usize::from(page.cols) != cols || page.rows.iter().any(|row| row.cells.len() > cols)
+        };
+        if position.space != self.primary.history_space()
+            || oldest_page_first.iter().any(has_other_width)
+        {
+            return None;
+        }
+        if position.live_top < self.primary.rows_evicted() {
+            return Some(0);
+        }
+
+        let mut rows = Vec::new();
+        for page in oldest_page_first {
+            rows.extend(self.rows_with_registered_links(page));
+        }
+        rows.drain(..rows.len().saturating_sub(self.primary.history_row_limit()));
+        for row in &mut rows {
+            row.cells.resize(cols, Cell::default());
+        }
+        self.invalidate_grid_coordinate_space();
+        self.shell_marks
+            .retain(|mark| mark.point.y >= position.live_top);
+        for mark in &mut self.shell_marks {
+            mark.point.y += rows.len();
+        }
+        Some(self.primary.replace_history_before(position.live_top, rows))
     }
 
     /// Drop the oldest `count` rows of the primary screen's scrollback — the
@@ -952,14 +1046,23 @@ impl Terminal {
         // screen never does (Ghostty v1.3.1): full-screen programs lay it out
         // themselves and repaint on SIGWINCH.
         let autowrap = self.modes.autowrap();
-        self.primary.resize(size.cols, size.rows, autowrap);
+        let resize = if self.keeps_view_on_resize {
+            Screen::resize_keeping_view
+        } else {
+            Screen::resize
+        };
+        resize(&mut self.primary, size.cols, size.rows, autowrap);
         if let Some(alt) = &mut self.alt {
-            alt.resize(size.cols, size.rows, false);
+            resize(alt, size.cols, size.rows, false);
         }
         self.size = size;
         if !columns_changed && self.active_next_row() < active_next_before {
             self.invalidate_grid_coordinate_space();
         }
+    }
+
+    pub fn set_keeps_view_on_resize(&mut self, keeps: bool) {
+        self.keeps_view_on_resize = keeps;
     }
 
     /// Enable or suppress terminal-generated report replies at the drain
@@ -1021,6 +1124,10 @@ impl Terminal {
         &mut self,
     ) -> Vec<crate::kitty_clipboard::KittyClipboardRequest> {
         std::mem::take(&mut self.pending_kitty_clipboard)
+    }
+
+    pub fn set_serves_clipboard(&mut self, serves: bool) {
+        self.serves_clipboard = serves;
     }
 
     /// Grant OSC 5522 password `pw` reads and/or writes for this session
@@ -1169,6 +1276,10 @@ impl Terminal {
     ) {
         self.colors
             .set_base_colors(default_fg, default_bg, cursor, palette);
+    }
+
+    pub fn set_answer_colors(&mut self, colors: Option<Arc<crate::AnswerColors>>) {
+        self.answer_colors = colors;
     }
 
     fn apply_sgr(&mut self, attrs: &[SgrAttr]) {

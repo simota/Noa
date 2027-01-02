@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::app::host_transfers::Content;
 
 impl App {
     pub(in crate::app) fn copy_selection_to_clipboard(&mut self) {
@@ -23,7 +24,7 @@ impl App {
             // Native menu accelerators reach this path without a winit key
             // press. Send a complete gesture, including a negotiated release.
             self.mark_pane_user_input(window_id, pane_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
+            self.type_into_pane(window_id, pane_id, bytes);
         } else if let Some(snapshot) = selected_text {
             self.copy_snapshot(snapshot, noa_config::CopyOnSelect::Clipboard);
         }
@@ -266,13 +267,19 @@ impl App {
         ) {
             return;
         }
-        let contents = match self.clipboard.get_paste_contents() {
+        let mut contents = match self.clipboard.get_paste_contents() {
             Ok(contents) => contents,
             Err(err) => {
                 log::warn!("failed to read clipboard for paste: {err}");
                 return;
             }
         };
+        if self.is_pane_of_a_device(window_id, pane_id) {
+            contents = match Content::of_a_paste(contents) {
+                Ok(to_send) => return self.paste_at_host(window_id, pane_id, to_send),
+                Err(other) => other,
+            };
+        }
         let text = match contents {
             PasteContents::FileUrls(paths) => clipboard::file_urls_to_paste_string(&paths),
             PasteContents::Image(png_bytes) => match clipboard::write_temp_png(&png_bytes) {
@@ -294,6 +301,10 @@ impl App {
         pane_id: PaneId,
         paths: &[std::path::PathBuf],
     ) {
+        if self.is_pane_of_a_device(window_id, pane_id) {
+            let files = paths.iter().cloned().map(Content::File).collect();
+            return self.paste_at_host(window_id, pane_id, files);
+        }
         let text = clipboard::file_urls_to_paste_string(paths);
         self.paste_text_to_pane(window_id, pane_id, text);
     }
@@ -315,28 +326,56 @@ impl App {
         text: String,
         then_enter: bool,
     ) {
-        let bracketed_paste = self.bracketed_paste(window_id, pane_id);
         // Paste protection: confirm before sending content that could run a
         // command on its own (a newline), or that tries to break out of
         // bracketed paste. The raw text (not the encoding) is stored on the
         // dialog: encoding is re-derived at confirm time so a mode change
         // while the dialog is open can't produce a stale encoding.
-        if self.config.clipboard_paste_protection && input::paste_is_unsafe(&text, bracketed_paste)
-        {
-            let lines = text.lines().count().max(1);
-            self.open_confirm_dialog(
+        if self.must_ask_to_paste(window_id, pane_id, &text) {
+            self.ask_to_paste(
                 confirm_window_id,
-                format!("Paste {lines} line(s) of text?"),
-                ConfirmAction::Paste {
-                    window_id,
-                    pane_id,
-                    text,
-                    then_enter,
-                },
+                window_id,
+                pane_id,
+                text,
+                then_enter,
+                None,
             );
             return;
         }
         self.write_paste_text_to_pane(window_id, pane_id, &text, then_enter);
+    }
+
+    pub(in crate::app) fn must_ask_to_paste(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        text: &str,
+    ) -> bool {
+        self.config.clipboard_paste_protection
+            && input::paste_is_unsafe(text, self.bracketed_paste(window_id, pane_id))
+    }
+
+    pub(in crate::app) fn ask_to_paste(
+        &mut self,
+        confirm_window_id: WindowId,
+        window_id: WindowId,
+        pane_id: PaneId,
+        text: String,
+        then_enter: bool,
+        armed_at: Option<Instant>,
+    ) {
+        let lines = text.lines().count().max(1);
+        self.open_confirm_dialog_armed(
+            confirm_window_id,
+            format!("Paste {lines} line(s) of text?"),
+            ConfirmAction::Paste {
+                window_id,
+                pane_id,
+                text,
+                then_enter,
+            },
+            armed_at,
+        );
     }
 
     pub(in crate::app) fn write_paste_text_to_pane(
@@ -346,26 +385,38 @@ impl App {
         text: &str,
         then_enter: bool,
     ) {
-        let bracketed_paste = self.bracketed_paste(window_id, pane_id);
-        if let Some(mut bytes) = input::encode_paste(text, bracketed_paste) {
-            // The trailing Enter is appended after the paste encoding — outside
-            // the bracketed-paste wrapper, where a newline is inert data — so
-            // the pair travels in one queue element and is admitted or dropped
-            // atomically. Written separately, a backpressured input queue could
-            // drop the large paste yet admit the tiny Enter, executing whatever
-            // already sits on the prompt line. It is encoded under the target
-            // pane's Kitty flags: a report-all-keys client reads Enter as
-            // `CSI 13 u`, not a legacy CR. Skipped entirely when nothing was
-            // pasted, for the same run-the-stale-prompt-line reason.
-            if then_enter {
-                bytes.extend_from_slice(&input::encode_enter_key(
-                    self.pane_kitty_keyboard_flags(window_id, pane_id),
-                ));
-            }
-            self.mark_pane_paste_input(window_id, pane_id);
-            self.snap_pane_viewport_to_bottom(window_id, pane_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
+        if let Some(bytes) = self.begin_paste(window_id, pane_id, text, then_enter) {
+            self.type_into_pane(window_id, pane_id, bytes);
         }
+    }
+
+    pub(in crate::app) fn begin_paste(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        text: &str,
+        then_enter: bool,
+    ) -> Option<Vec<u8>> {
+        let bracketed_paste = self.bracketed_paste(window_id, pane_id);
+        let mut bytes = input::encode_paste(text, bracketed_paste)?;
+        // The trailing Enter is appended after the paste encoding — outside
+        // the bracketed-paste wrapper, where a newline is inert data — so
+        // the pair travels in one queue element and is admitted or dropped
+        // atomically. Written separately, a backpressured input queue could
+        // drop the large paste yet admit the tiny Enter, executing whatever
+        // already sits on the prompt line. It is encoded under the target
+        // pane's Kitty flags: a report-all-keys client reads Enter as
+        // `CSI 13 u`, not a legacy CR. Skipped entirely when nothing was
+        // pasted, for the same run-the-stale-prompt-line reason.
+        if then_enter {
+            bytes.extend_from_slice(&input::encode_enter_key(
+                self.pane_kitty_keyboard_flags(window_id, pane_id),
+            ));
+        }
+        self.take_tab_back(window_id);
+        self.mark_pane_paste_input(window_id, pane_id);
+        self.snap_pane_viewport_to_bottom(window_id, pane_id);
+        Some(bytes)
     }
 
     /// The target pane's active Kitty keyboard progressive-enhancement flags
@@ -421,7 +472,7 @@ impl App {
             }
         };
         let reply = Terminal::osc52_read_reply(target, &text);
-        self.write_pane_pty_bytes(window_id, pane_id, reply);
+        self.write_pane_answer(window_id, pane_id, reply);
     }
 
     /// Raise a confirmation dialog before revealing the clipboard to a program
@@ -448,6 +499,40 @@ impl App {
                 pane_id,
                 target,
             },
+            Some(Instant::now() + CLIPBOARD_READ_ARM_DELAY),
+        );
+    }
+
+    pub(in crate::app) fn ask_to_take_over(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        holder: &crate::remote_attach::Holder,
+    ) {
+        self.open_confirm_dialog_armed(
+            window_id,
+            format!("Take this pane over from {holder}?"),
+            ConfirmAction::TakeOverRemote { window_id, pane_id },
+            Some(Instant::now() + CLIPBOARD_READ_ARM_DELAY),
+        );
+    }
+
+    pub(in crate::app) fn ask_to_close_on_the_device(
+        &mut self,
+        text: String,
+        question: mirror_windows::CloseQuestion,
+    ) {
+        let tab = question.window_id;
+        if self.overview_visible {
+            self.hide_tab_overview();
+            self.focus_tab(tab);
+        } else if self.tab_is_in_front(tab) == Some(false) {
+            self.focus_tab(tab);
+        }
+        self.open_confirm_dialog_armed(
+            tab,
+            text,
+            ConfirmAction::CloseOnDevice { question },
             Some(Instant::now() + CLIPBOARD_READ_ARM_DELAY),
         );
     }
@@ -534,26 +619,15 @@ impl App {
         window_id: WindowId,
         event: &KeyEvent,
     ) {
-        let remembers = self
-            .confirm_dialog
-            .as_ref()
-            .is_some_and(|session| confirm_action_can_remember(&session.action));
         // Prompts that end sessions: a held key's repeat must not answer the
         // next prompt the previous press just opened ("Review Windows" opens
         // one prompt from another, and falls back to the plain quit or
         // close prompt).
         if event.repeat
-            && self.confirm_dialog.as_ref().is_some_and(|session| {
-                matches!(
-                    session.action,
-                    ConfirmAction::ReviewWindows { .. }
-                        | ConfirmAction::ReviewTab { .. }
-                        | ConfirmAction::Quit
-                        | ConfirmAction::CloseWindow { .. }
-                        | ConfirmAction::CloseTab { .. }
-                        | ConfirmAction::ClosePane { .. }
-                )
-            })
+            && self
+                .confirm_dialog
+                .as_ref()
+                .is_some_and(|session| needs_a_new_key_press(&session.action))
         {
             return;
         }
@@ -575,13 +649,12 @@ impl App {
             self.request_window_redraw(window_id);
             return;
         }
-        let (confirm, remember) = match &event.logical_key {
-            Key::Named(NamedKey::Enter) => (true, false),
-            Key::Named(NamedKey::Escape) => (false, false),
-            Key::Character(s) if s.eq_ignore_ascii_case("y") => (true, false),
-            Key::Character(s) if s.eq_ignore_ascii_case("n") => (false, false),
-            Key::Character(s) if remembers && s.eq_ignore_ascii_case("a") => (true, true),
-            _ => return, // swallow anything else while modal
+        let Some((confirm, remember)) = self
+            .confirm_dialog
+            .as_ref()
+            .and_then(|session| session.action.answer_to(&event.logical_key))
+        else {
+            return;
         };
         if confirm
             && let Some(session) = &self.confirm_dialog
@@ -592,7 +665,8 @@ impl App {
         let Some(session) = self.confirm_dialog.take() else {
             return;
         };
-        if remember {
+        let confirm = confirm && !session.action.is_denied_by(&self.config);
+        if confirm && remember {
             self.confirm_kitty_clipboard(session.action, true);
         } else if confirm {
             self.run_confirm_action(event_loop, session.action);
@@ -617,12 +691,19 @@ impl App {
                 pane_id,
                 endpoint,
             } => self.confirm_detached_remote_retry(window_id, pane_id, endpoint),
+            ConfirmAction::TakeOverRemote { window_id, pane_id } => {
+                self.take_over_pane(window_id, pane_id)
+            }
             ConfirmAction::Paste {
                 window_id,
                 pane_id,
                 text,
                 then_enter,
-            } => self.write_paste_text_to_pane(window_id, pane_id, &text, then_enter),
+            } => {
+                if !self.answer_about_sent_paths(window_id, pane_id, Some(&text)) {
+                    self.write_paste_text_to_pane(window_id, pane_id, &text, then_enter);
+                }
+            }
             ConfirmAction::ClipboardRead {
                 window_id,
                 pane_id,
@@ -634,9 +715,14 @@ impl App {
             }
             ConfirmAction::ClipboardWrite { text } => self.write_text_to_clipboard(&text),
             ConfirmAction::ClosePane { window_id, pane_id } => {
-                self.close_pane(event_loop, window_id, pane_id)
+                self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows)
             }
-            ConfirmAction::CloseTab { window_id } => self.close_tab(event_loop, window_id),
+            ConfirmAction::CloseTab { window_id } => {
+                self.close_tab(event_loop, window_id, HostFocus::Follows)
+            }
+            ConfirmAction::CloseOnDevice { question } => {
+                self.close_on_the_device_as_agreed(question)
+            }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
             ConfirmAction::ReviewWindows { review, tabs } => {
@@ -650,6 +736,36 @@ impl App {
             } => self.accept_reviewed_tab(event_loop, review, tab, rest, accepted),
         }
     }
+}
+
+impl ConfirmAction {
+    pub(in crate::app) fn answer_to(&self, key: &Key) -> Option<(bool, bool)> {
+        match key {
+            Key::Named(NamedKey::Enter) => Some((true, false)),
+            Key::Named(NamedKey::Escape) => Some((false, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("y") => Some((true, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("n") => Some((false, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("a") => {
+                confirm_action_can_remember(self).then_some((true, true))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_denied_by(&self, config: &AppConfig) -> bool {
+        let access = match self {
+            Self::ClipboardRead { .. } | Self::KittyClipboardRead { .. } => config.clipboard_read,
+            Self::ClipboardWrite { .. } | Self::KittyClipboardWrite { .. } => {
+                config.clipboard_write
+            }
+            _ => return false,
+        };
+        access == noa_config::ClipboardAccess::Deny
+    }
+}
+
+fn needs_a_new_key_press(action: &ConfirmAction) -> bool {
+    action.asks_to_close() || matches!(action, ConfirmAction::TakeOverRemote { .. })
 }
 
 /// Whether the dialog offers "allow and remember": an OSC 5522 request that
@@ -693,7 +809,7 @@ fn application_copy_bytes(terminal: &noa_grid::Terminal) -> Option<Vec<u8>> {
 }
 
 /// How long an output-raised clipboard-read prompt ignores confirm keys.
-pub(super) const CLIPBOARD_READ_ARM_DELAY: Duration = Duration::from_millis(600);
+pub(in crate::app) const CLIPBOARD_READ_ARM_DELAY: Duration = Duration::from_millis(600);
 
 /// Whether a confirm key may answer a dialog armed at `armed_at`. Cancel keys
 /// are always honoured; only confirmation waits for the dialog to arm.
@@ -704,6 +820,81 @@ fn confirm_dialog_armed(armed_at: Option<Instant>, now: Instant) -> bool {
 #[cfg(test)]
 mod confirm_tests {
     use super::*;
+
+    #[test]
+    fn a_held_key_never_answers_the_question_it_opened() {
+        let window_id = WindowId::from(1);
+        let pane_id = PaneId::new(1);
+        assert!(needs_a_new_key_press(&ConfirmAction::TakeOverRemote {
+            window_id,
+            pane_id,
+        }));
+        assert!(needs_a_new_key_press(&ConfirmAction::ClosePane {
+            window_id,
+            pane_id,
+        }));
+        assert!(!needs_a_new_key_press(&ConfirmAction::ClipboardWrite {
+            text: String::new(),
+        }));
+    }
+
+    #[test]
+    fn a_question_about_the_clipboard_is_void_once_the_settings_deny_it() {
+        use noa_config::ClipboardAccess::{Allow, Ask, Deny};
+        use noa_grid::kitty_clipboard::KittyClipboardRequest;
+        let window_id = WindowId::from(1);
+        let pane_id = PaneId::new(1);
+        let kitty = |packets: &[u8]| {
+            let mut terminal = Terminal::new(GridSize::new(80, 24));
+            noa_vt::Stream::new().feed(packets, &mut terminal);
+            terminal.take_pending_kitty_clipboard().remove(0)
+        };
+        let KittyClipboardRequest::Read(read) = kitty(b"\x1b]5522;type=read;Lg==\x07") else {
+            panic!("no read");
+        };
+        let KittyClipboardRequest::Write(write) =
+            kitty(b"\x1b]5522;type=write\x07\x1b]5522;type=wdata\x07")
+        else {
+            panic!("no write");
+        };
+        let reads = [
+            ConfirmAction::ClipboardRead {
+                window_id,
+                pane_id,
+                target: "c".to_owned(),
+            },
+            ConfirmAction::KittyClipboardRead {
+                window_id,
+                pane_id,
+                read,
+                listing: Vec::new(),
+                data: Vec::new(),
+            },
+        ];
+        let writes = [
+            ConfirmAction::ClipboardWrite {
+                text: "hi".to_owned(),
+            },
+            ConfirmAction::KittyClipboardWrite {
+                window_id,
+                pane_id,
+                write,
+            },
+        ];
+        let startup = noa_config::StartupConfig::default();
+        let mut config = AppConfig::from_startup(startup, false, Default::default());
+        for (read, write) in [(Ask, Ask), (Deny, Ask), (Ask, Deny), (Allow, Deny)] {
+            config.clipboard_read = read;
+            config.clipboard_write = write;
+            for question in &reads {
+                assert_eq!(question.is_denied_by(&config), read == Deny);
+            }
+            for question in &writes {
+                assert_eq!(question.is_denied_by(&config), write == Deny);
+            }
+            assert!(!ConfirmAction::Quit.is_denied_by(&config));
+        }
+    }
 
     #[test]
     fn output_raised_dialog_ignores_confirm_keys_until_armed() {

@@ -5,14 +5,16 @@
 //! `UserEvent::IpcAction` (DEC-C).
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use super::applescript::{ScriptSpawn, usable_cwd};
+use super::keyboard_owner::withdraw_close_question;
 use super::state::{IpcSpawn, Orchestration};
 use super::*;
 use crate::ipc_bridge::{
-    AppIpcBackend, IpcActionKind, IpcActionReply, PanelSurfaceFacts, bare_panel, card_to_panel,
-    registry_key,
+    AppIpcBackend, EventSink, IpcActionKind, IpcActionReply, IpcPendingTable, IpcShared,
+    PanelSurfaceFacts, bare_panel, card_to_panel, registry_key,
 };
 use crate::session_store::SessionCardId;
 use noa_ipc::{ChangedPanel, FieldMask, Panel};
@@ -22,24 +24,147 @@ use noa_ipc::{ChangedPanel, FieldMask, Panel};
 const IPC_SNAPSHOT_REFRESH: Duration = Duration::from_millis(500);
 
 /// Starts the board timeline service on `<data-dir>/noa/boards/`
-/// (`docs/specs/board-timeline.md` L2-5). This runs on the UI thread, so it
-/// only resolves the path and starts the service thread, which creates the
-/// directory. `None`, logged once, when the data dir cannot be resolved or
-/// the thread cannot start; a directory the service cannot open is logged
-/// there. Either way the server answers `noa.timeline.*` as `unsupported`
-/// and advertises no `boardTimelineV1`.
-fn start_timeline() -> Option<crate::timeline::TimelineHandle> {
-    let Some(root) = noa_config::timeline_boards_dir() else {
-        log::warn!("timeline: cannot resolve the data dir, board timeline disabled");
-        return None;
-    };
-    match crate::timeline::start(root) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
+/// (`docs/specs/board-timeline.md` L2-5). This can run on the UI thread, so it
+/// only starts the service thread, which creates the directory. `None`,
+/// logged once, when the thread cannot start; a directory the service cannot
+/// open is logged there. Either way the server answers `noa.timeline.*` as
+/// `unsupported` and advertises no `boardTimelineV1`.
+fn start_timeline(root: PathBuf) -> Option<crate::timeline::TimelineHandle> {
+    crate::timeline::start(root)
+        .inspect_err(|err| {
             log::warn!("timeline: service not started, board timeline disabled: {err}");
-            None
+        })
+        .ok()
+}
+
+#[derive(Clone)]
+pub(super) struct BackendSource {
+    pub(super) shared: Arc<Mutex<IpcShared>>,
+    pub(super) events: EventSink,
+    pub(super) pending: IpcPendingTable,
+    pub(super) next_request: Arc<AtomicU64>,
+    pub(super) timeline: SharedService<crate::timeline::TimelineHandle>,
+    pub(super) widgets: SharedService<crate::widget::WidgetHandle>,
+    pub(super) clients: OpenSessions,
+}
+
+impl BackendSource {
+    pub(super) fn with_the_same_widgets<T>(&self, restart: impl FnOnce() -> T) -> T {
+        let running = self.widgets.running();
+        let restarted = restart();
+        drop(running);
+        restarted
+    }
+
+    pub(super) fn backend(&self) -> AppIpcBackend {
+        self.backend_of(None)
+    }
+
+    pub(super) fn backend_of(&self, viewer: Option<ViewerDevice>) -> AppIpcBackend {
+        AppIpcBackend {
+            viewer,
+            shared: self.shared.clone(),
+            events: self.events.clone(),
+            pending: self.pending.clone(),
+            next_request: self.next_request.clone(),
+            timeline: self.timeline.running_or(start_timeline),
+            widgets: self.widgets.running_or(|root| {
+                crate::widget::start(root, self.shared.clone())
+                    .inspect_err(|err| log::warn!("widgets: service not started: {err}"))
+                    .ok()
+            }),
+            clients: self.clients.clone(),
         }
     }
+}
+
+pub(super) struct SharedService<T> {
+    root: Option<PathBuf>,
+    running: Arc<Mutex<Weak<T>>>,
+}
+
+impl<T> Clone for SharedService<T> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            running: Arc::clone(&self.running),
+        }
+    }
+}
+
+impl<T> SharedService<T> {
+    pub(super) fn new(root: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            running: Arc::default(),
+        }
+    }
+
+    pub(super) fn running(&self) -> Option<Arc<T>> {
+        self.running.lock().upgrade()
+    }
+
+    fn running_or(&self, start: impl FnOnce(PathBuf) -> Option<T>) -> Option<Arc<T>> {
+        let mut slot = self.running.lock();
+        if let Some(running) = slot.upgrade() {
+            return Some(running);
+        }
+        let Some(root) = self.root.clone() else {
+            log::warn!("noa-ipc: no data directory, a service of the server is disabled");
+            return None;
+        };
+        let started = Arc::new(start(root)?);
+        *slot = Arc::downgrade(&started);
+        Some(started)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SnapshotStep {
+    Unserved,
+    Current,
+    Build(PublishedSnapshot),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PublishedSnapshot {
+    signature: Option<u64>,
+    at: Instant,
+}
+
+pub(super) fn next_snapshot(
+    last: Option<PublishedSnapshot>,
+    is_served: bool,
+    signature: impl FnOnce() -> u64,
+    now: Instant,
+) -> SnapshotStep {
+    if !is_served {
+        return SnapshotStep::Unserved;
+    }
+    let signature = Some(signature());
+    match last {
+        Some(last)
+            if last.signature == signature
+                && now.saturating_duration_since(last.at) < IPC_SNAPSHOT_REFRESH =>
+        {
+            SnapshotStep::Current
+        }
+        _ => SnapshotStep::Build(PublishedSnapshot { signature, at: now }),
+    }
+}
+
+pub(super) fn server_status(
+    server: Option<&noa_ipc::ServerHandle>,
+    last_error: Option<&str>,
+) -> String {
+    let running = server.map(|handle| {
+        (
+            handle.bind_addr().to_string(),
+            handle.port(),
+            handle.control_connection_count(),
+        )
+    });
+    crate::theme_settings::format_server_status(running, last_error)
 }
 
 impl App {
@@ -89,22 +214,7 @@ impl App {
             .server_bind
             .parse()
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        if self.widget_service.is_none()
-            && let Some(root) = dirs::data_local_dir().map(|d| d.join("noa").join("widgets"))
-        {
-            match crate::widget::start(root, self.ipc_shared.clone()) {
-                Ok(handle) => self.widget_service = Some(handle),
-                Err(err) => log::warn!("widgets: service not started: {err}"),
-            }
-        }
-        let backend = AppIpcBackend {
-            shared: self.ipc_shared.clone(),
-            proxy: self.proxy.clone(),
-            pending: self.ipc_pending.clone(),
-            next_request: self.ipc_next_request.clone(),
-            timeline: start_timeline(),
-            widgets: self.widget_service.clone(),
-        };
+        let backend = self.ipc_backends.backend();
         let config = noa_ipc::ServerConfig {
             port: self.config.server_port,
             bind_addr,
@@ -112,6 +222,7 @@ impl App {
             allowed_scopes,
             hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
         };
         match noa_ipc::Server::start(
             config,
@@ -150,19 +261,12 @@ impl App {
     /// settings-panel-server-status: the `ServerStatus` row's display text
     /// for the server's *current* live state — running (with client count),
     /// stopped, or the last bind failure. A pure formatting call over
-    /// `self.ipc_server`/`self.ipc_broadcaster`/`self.ipc_last_error`, kept
+    /// `self.ipc_server`/`self.ipc_last_error`, kept
     /// as its own method so both `open_theme_settings_session` (seeding a
     /// freshly opened row) and [`Self::refresh_theme_settings_server_status`]
     /// (pushing an update into an already-open one) compute it identically.
     pub(super) fn server_status_display(&self) -> String {
-        let running = self.ipc_server.as_ref().map(|handle| {
-            (
-                handle.bind_addr().to_string(),
-                handle.port(),
-                self.ipc_broadcaster.connection_count(),
-            )
-        });
-        crate::theme_settings::format_server_status(running, self.ipc_last_error.as_deref())
+        server_status(self.ipc_server.as_ref(), self.ipc_last_error.as_deref())
     }
 
     /// settings-panel-server-status (liveness, R-3/AC-4a-equivalent): push a
@@ -199,9 +303,12 @@ impl App {
     /// so panes spawned before the restart keep pushing to whichever server
     /// currently owns the broadcaster's connections — no respawn needed.
     pub(super) fn restart_ipc_server(&mut self) {
-        self.ipc_server = None;
-        self.ipc_install_attempted = false;
-        self.install_ipc_server_if_needed();
+        let backends = self.ipc_backends.clone();
+        backends.with_the_same_widgets(|| {
+            self.ipc_server = None;
+            self.ipc_install_attempted = false;
+            self.install_ipc_server_if_needed();
+        });
     }
 
     /// Rebuild the IPC read snapshot (panels + pane-id registry + terminal
@@ -210,22 +317,25 @@ impl App {
     /// pane set, busy, attention, or display name) rebuilds immediately —
     /// the coarser `IPC_SNAPSHOT_REFRESH` tick still runs on top of that to
     /// catch cwd/preview staleness the cheap signature doesn't cover.
-    /// Gated on the server actually running so a disabled server costs
-    /// nothing (spec "Zero overhead when disabled").
+    /// Gated on the server or a remote viewer's session actually running, so a
+    /// disabled server costs nothing (spec "Zero overhead when disabled").
     pub(super) fn sync_ipc_snapshot(&mut self) {
-        if self.ipc_server.is_none() {
-            return;
+        match next_snapshot(
+            self.ipc_snapshot,
+            self.ipc_is_served(),
+            || self.ipc_structural_signature(),
+            Instant::now(),
+        ) {
+            SnapshotStep::Unserved => {
+                if self.ipc_snapshot.take().is_some() {
+                    let unread = std::mem::take(&mut self.ipc_shared.lock().terminals);
+                    drop(unread);
+                }
+                return;
+            }
+            SnapshotStep::Current => return,
+            SnapshotStep::Build(published) => self.ipc_snapshot = Some(published),
         }
-
-        let sig = self.ipc_structural_signature();
-        let due = self
-            .ipc_snapshot_at
-            .is_none_or(|at| at.elapsed() >= IPC_SNAPSHOT_REFRESH);
-        if sig == self.ipc_snapshot_sig && !due {
-            return;
-        }
-        self.ipc_snapshot_sig = sig;
-        self.ipc_snapshot_at = Some(Instant::now());
 
         let mut panels = Vec::new();
         let mut terminals = HashMap::new();
@@ -329,6 +439,15 @@ impl App {
                 ));
                 terminals.insert(key, surface.terminal.clone());
             }
+            for (window_id, state) in &self.windows {
+                for float in state.floats.floats() {
+                    if let Some(surface) = state.surfaces.get(&float.id) {
+                        terminals
+                            .entry((u64::from(*window_id), float.id.get()))
+                            .or_insert_with(|| surface.terminal.clone());
+                    }
+                }
+            }
             let previous = std::mem::replace(&mut shared.panels, Arc::new(panels));
             shared.terminals = terminals;
             let stale_attach_keys = stale_registry_keys(shared.attach_panes.keys(), &live_keys);
@@ -377,6 +496,22 @@ impl App {
         }
     }
 
+    pub(super) fn publish_ipc_snapshots(&mut self) {
+        self.expire_ipc_snapshot();
+        self.sync_ipc_snapshot();
+        self.sync_remote_layout();
+    }
+
+    fn ipc_is_served(&self) -> bool {
+        self.ipc_server.is_some() || self.remote_host.has_session()
+    }
+
+    fn expire_ipc_snapshot(&mut self) {
+        if let Some(published) = &mut self.ipc_snapshot {
+            published.signature = None;
+        }
+    }
+
     /// A lock-free signature over the IPC snapshot's cheap, frequently
     /// changing fields (pane set, busy, attention, display name, and the
     /// agent-orchestration state a waiter blocks on: agent report count,
@@ -408,6 +543,12 @@ impl App {
             return;
         };
         let result = self.execute_ipc_action(event_loop, pending.action);
+        if let Some(question) = withdraw_close_question(&mut self.confirm_dialog, &result) {
+            self.request_window_redraw(question.window_id);
+            self.show_error_toast(
+                "The windows changed. Close again if you still want to.".to_string(),
+            );
+        }
         let _ = pending.reply.send(result);
     }
 
@@ -428,6 +569,7 @@ impl App {
                     Some(id) => Some(self.resolve_ipc_window_or_group(id)?),
                     None => None,
                 };
+                self.check_joins_a_local_window(target_window)?;
                 // `newTab`'s `windowId` targets the logical window group
                 // (spec: a tab is created *in* a window). Temporarily
                 // pointing `self.focused` at a tab of that group makes
@@ -488,12 +630,14 @@ impl App {
                 // no dialog is ever opened and the pane is closed for real
                 // before this replies `Ok`.
                 let (window_id, pane_id) = self.resolve_ipc_pane(pane)?;
-                self.close_pane(event_loop, window_id, pane_id);
+                refuse_for_another_device(
+                    self.mirror_device(window_id),
+                    "closing a pane of another device",
+                )?;
+                self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows);
                 // Like a spawn: a client listing right after this reply must
                 // no longer see the pane.
-                self.ipc_snapshot_sig = 0;
-                self.ipc_snapshot_at = None;
-                self.sync_ipc_snapshot();
+                self.publish_ipc_snapshots();
                 Ok(IpcActionReply::Ok)
             }
             IpcActionKind::SendText {
@@ -537,44 +681,64 @@ impl App {
                     // answers. The drop is pushed now, before the pane's reply
                     // can come back as a later event on this thread.
                     if self.acknowledge_session_card(window_id, pane_id) {
-                        self.ipc_snapshot_sig = 0;
-                        self.ipc_snapshot_at = None;
-                        self.sync_ipc_snapshot();
+                        self.publish_ipc_snapshots();
                     }
                 }
                 Ok(IpcActionReply::Ok)
             }
+            IpcActionKind::ApplyLayout {
+                window_group,
+                expected_revision,
+                change,
+            } => self
+                .apply_remote_layout(event_loop, window_group, expected_revision, change)
+                .map(IpcActionReply::LayoutApplied),
             IpcActionKind::Spawn { target, params } => self
                 .execute_ipc_spawn(event_loop, target, params)
                 .map(IpcActionReply::NewPane),
-            IpcActionKind::ResizePane { pane, cols, rows } => {
+            IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer,
+                act,
+            } => self
+                .on_viewer_act(pane, &viewer, generation, act)
+                .map(|()| IpcActionReply::Ok),
+            IpcActionKind::SetClipboardImage { png } => self
+                .clipboard
+                .set_image(png)
+                .map(|()| IpcActionReply::Ok)
+                .map_err(|err| noa_ipc::IpcError::Internal(format!("{err:#}"))),
+            IpcActionKind::ViewerLeft { pane, generation } => {
+                self.on_viewer_left(pane, generation);
+                Ok(IpcActionReply::Ok)
+            }
+            IpcActionKind::ResizePane {
+                pane,
+                generation,
+                cols,
+                rows,
+            } => {
                 let (window_id, pane_id) = self.resolve_ipc_pane(pane)?;
+                let attach = self.ipc_shared.lock().resolve_attach_pane(pane)?;
                 let surface = self
                     .windows
                     .get_mut(&window_id)
                     .and_then(|state| state.surfaces.get_mut(&pane_id))
                     .ok_or(noa_ipc::IpcError::PaneClosed)?;
-                let resize_tx = match &surface.transport {
-                    SurfaceTransport::Local(local) => local.resize_tx.clone(),
-                    SurfaceTransport::Remote(_) => {
-                        return Err(noa_ipc::IpcError::Unsupported(
-                            "resize server-side remote pane",
-                        ));
-                    }
+                let SurfaceTransport::Local(local) = &surface.transport else {
+                    return Err(noa_ipc::IpcError::Unsupported(
+                        "resize server-side remote pane",
+                    ));
                 };
                 apply_attach_grid_first_resize(
-                    &surface.terminal,
+                    &attach,
+                    generation,
                     &mut surface.grid_size,
                     GridSize::new(cols, rows),
-                    |size| {
-                        resize_tx
-                            .send(size)
-                            .map_err(|_| noa_ipc::IpcError::PaneClosed)
-                    },
+                    |size| (local.resize_pty)(size).map_err(|_| noa_ipc::IpcError::PaneClosed),
                 )?;
-                if let SurfaceTransport::Local(local) = &surface.transport
-                    && let Some(io_thread) = local.io_thread.as_ref()
-                {
+                if let Some(io_thread) = local.io_thread.as_ref() {
                     io_thread.request_ipc_output_refresh();
                 }
                 Ok(IpcActionReply::Ok)
@@ -681,9 +845,7 @@ impl App {
         }
         // Rebuild the snapshot before replying, so a client that lists panes
         // right after this reply already sees the new worker.
-        self.ipc_snapshot_sig = 0;
-        self.ipc_snapshot_at = None;
-        self.sync_ipc_snapshot();
+        self.publish_ipc_snapshots();
         Ok(ipc_id)
     }
 
@@ -917,6 +1079,16 @@ impl App {
         Ok(float)
     }
 
+    fn check_joins_a_local_window(
+        &self,
+        window: Option<WindowId>,
+    ) -> Result<(), noa_ipc::IpcError> {
+        refuse_for_another_device(
+            window.and_then(|window_id| self.mirror_device(window_id)),
+            "a tab in a window of another device",
+        )
+    }
+
     /// A new tab with `spawn`'s overrides, in `window`'s group (the focused
     /// window's when `None`), like `noa.newTab`.
     fn ipc_spawn_tab(
@@ -925,6 +1097,7 @@ impl App {
         window: Option<WindowId>,
         spawn: ScriptSpawn,
     ) -> Result<(WindowId, PaneId), noa_ipc::IpcError> {
+        self.check_joins_a_local_window(window)?;
         if let Some(window_id) = window
             && self.windows.contains_key(&window_id)
         {
@@ -1068,27 +1241,11 @@ impl App {
         terminal: Arc<Mutex<Terminal>>,
         input: crate::io_thread::PtyInputQueue,
     ) -> crate::io_thread::RawAttachTap {
-        let raw_output = crate::io_thread::RawAttachTap::default();
-        let id = SessionCardId::new(
-            crate::session_store::SessionWindowId(u64::from(window_id)),
-            pane_id,
-        );
-        let key = registry_key(id);
-        let mut shared = self.ipc_shared.lock();
-        shared.registry.mint(key.0, key.1);
-        shared.attach_panes.insert(
-            key,
-            crate::ipc_bridge::IpcAttachPane::new(terminal, raw_output.clone(), input),
-        );
-        raw_output
+        add_attach_pane(&self.ipc_shared, window_id, pane_id, terminal, input)
     }
 
     pub(super) fn cleanup_ipc_attach_pane(&self, window_id: WindowId, pane_id: PaneId) {
-        let key = (u64::from(window_id), pane_id.get());
-        let attach = self.ipc_shared.lock().attach_panes.remove(&key);
-        if let Some(attach) = attach {
-            attach.shutdown();
-        }
+        end_attach_pane(&self.ipc_shared, window_id, pane_id);
     }
 
     /// The orchestrator IPC pane `pane` was spawned for, when it is a
@@ -1104,7 +1261,7 @@ impl App {
             .parent
     }
 
-    fn mint_ipc_pane(&self, window_id: WindowId, pane_id: PaneId) -> u64 {
+    pub(super) fn mint_ipc_pane(&self, window_id: WindowId, pane_id: PaneId) -> u64 {
         let id = SessionCardId::new(
             crate::session_store::SessionWindowId(u64::from(window_id)),
             pane_id,
@@ -1278,7 +1435,7 @@ fn split_created(
 /// A float can only hang from a pane of the split layout, so a float worker
 /// that orchestrates in turn hands its workers to the pane it floats over
 /// (the tab's split focus for a tab- or window-anchored float).
-fn float_host(
+pub(super) fn float_host(
     target: PaneId,
     target_anchor: Option<crate::floating::FloatAnchor>,
     split_focus: PaneId,
@@ -1432,6 +1589,16 @@ fn surface_facts(surface: &Surface, window: &WindowState) -> PanelSurfaceFacts {
     }
 }
 
+fn refuse_for_another_device(
+    device: Option<&noa_remote::device::DeviceName>,
+    asked: &'static str,
+) -> Result<(), noa_ipc::IpcError> {
+    match device {
+        Some(_) => Err(noa_ipc::IpcError::Unsupported(asked)),
+        None => Ok(()),
+    }
+}
+
 /// `refuseShell`: text meant for an agent is refused, with nothing written,
 /// while a plain shell is the pane's foreground process (probed now: the
 /// panel's `process` field can lag it by seconds). A pane that cannot be
@@ -1549,6 +1716,32 @@ fn auto_split_order(
         .collect()
 }
 
+pub(super) fn add_attach_pane(
+    shared: &Mutex<IpcShared>,
+    window_id: WindowId,
+    pane_id: PaneId,
+    terminal: Arc<Mutex<Terminal>>,
+    input: crate::io_thread::PtyInputQueue,
+) -> crate::io_thread::RawAttachTap {
+    let raw_output = crate::io_thread::RawAttachTap::default();
+    let key = (u64::from(window_id), pane_id.get());
+    let mut shared = shared.lock();
+    shared.registry.mint(key.0, key.1);
+    shared.attach_panes.insert(
+        key,
+        crate::ipc_bridge::IpcAttachPane::new(terminal, raw_output.clone(), input),
+    );
+    raw_output
+}
+
+pub(super) fn end_attach_pane(shared: &Mutex<IpcShared>, window_id: WindowId, pane_id: PaneId) {
+    let key = (u64::from(window_id), pane_id.get());
+    let attach = shared.lock().attach_panes.remove(&key);
+    if let Some(attach) = attach {
+        attach.shutdown();
+    }
+}
+
 /// The output tap of a pane IPC must not see (floating-panes REQ-023): it
 /// pushes to a broadcaster nothing can subscribe to, under no pane id.
 pub(super) fn hidden_ipc_output_tap() -> crate::io_thread::IpcOutputTap {
@@ -1569,17 +1762,24 @@ fn stale_registry_keys<'a>(
 }
 
 fn apply_attach_grid_first_resize(
-    terminal: &Arc<Mutex<Terminal>>,
+    attach: &crate::ipc_bridge::IpcAttachPane,
+    generation: u64,
     current_size: &mut GridSize,
     new_size: GridSize,
     dispatch_pty_resize: impl FnOnce(GridSize) -> Result<(), noa_ipc::IpcError>,
 ) -> Result<(), noa_ipc::IpcError> {
-    if *current_size == new_size {
-        return Ok(());
+    let resized = attach.apply_to_terminal(generation, |terminal| {
+        if *current_size == new_size {
+            return false;
+        }
+        *current_size = new_size;
+        terminal.resize(new_size);
+        true
+    })?;
+    if resized {
+        dispatch_pty_resize(new_size)?;
     }
-    *current_size = new_size;
-    terminal.lock().resize(new_size);
-    dispatch_pty_resize(new_size)
+    Ok(())
 }
 
 /// Map a pty input queue outcome onto the `noa.sendText` reply. `Queued` and
@@ -1607,14 +1807,28 @@ mod attach_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    fn attach_pane(
+        terminal: &Arc<Mutex<Terminal>>,
+    ) -> (
+        crate::ipc_bridge::IpcAttachPane,
+        crate::io_thread::RawAttachTap,
+    ) {
+        let tap = crate::io_thread::RawAttachTap::default();
+        let (input, _) = crate::io_thread::input_channel();
+        let attach = crate::ipc_bridge::IpcAttachPane::new(terminal.clone(), tap.clone(), input);
+        (attach, tap)
+    }
+
     #[test]
     fn attach_resize_dispatch_observes_grid_already_resized() {
         let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
         let mut current_size = GridSize::new(80, 24);
         let dispatched = AtomicBool::new(false);
+        let (attach, _tap) = attach_pane(&terminal);
 
         apply_attach_grid_first_resize(
-            &terminal,
+            &attach,
+            1,
             &mut current_size,
             GridSize::new(120, 40),
             |size| {
@@ -1627,6 +1841,36 @@ mod attach_tests {
 
         assert!(dispatched.load(Ordering::SeqCst));
         assert_eq!(current_size, GridSize::new(120, 40));
+    }
+
+    #[test]
+    fn a_queued_resize_of_an_older_generation_leaves_the_grid_as_it_is() {
+        let size = GridSize::new(80, 24);
+        let terminal = Arc::new(Mutex::new(Terminal::new(size)));
+        let (attach, tap) = attach_pane(&terminal);
+        let mut current_size = size;
+        let queued = |generation, current_size: &mut GridSize| {
+            apply_attach_grid_first_resize(
+                &attach,
+                generation,
+                current_size,
+                GridSize::new(120, 40),
+                |_| Ok(()),
+            )
+        };
+
+        tap.detach(2);
+        for former in [1, 2] {
+            assert!(matches!(
+                queued(former, &mut current_size),
+                Err(noa_ipc::IpcError::PaneClosed)
+            ));
+            assert_eq!(current_size, size);
+            assert_eq!(terminal.lock().size, size);
+        }
+
+        queued(3, &mut current_size).unwrap();
+        assert_eq!(terminal.lock().size, GridSize::new(120, 40));
     }
 
     #[test]
@@ -2403,6 +2647,22 @@ mod orchestration_limit_tests {
 
         assert!(check_paste_mode(4, true, true).is_ok());
         assert!(check_paste_mode(4, false, false).is_ok());
+    }
+
+    #[test]
+    fn a_client_of_this_machine_closes_no_pane_of_another_device() {
+        let device = "home-mini".parse().unwrap();
+        let refused = refuse_for_another_device(Some(&device), "closing it").unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "unsupported backend operation: closing it"
+        );
+        assert!(refuse_for_another_device(None, "closing it").is_ok());
+
+        let source = include_str!("ipc.rs");
+        let body = &source[source.find("IpcActionKind::ClosePane { pane } =>").unwrap()..];
+        let refuses = body.find("refuse_for_another_device(").unwrap();
+        assert!(refuses < body.find("self.close_pane(").unwrap());
     }
 
     // refuseShell: a shell in front right now refuses the text; an agent, or

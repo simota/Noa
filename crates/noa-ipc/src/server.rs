@@ -3,11 +3,11 @@
 //! NFR-3).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,29 +17,22 @@ use tungstenite::handshake::server::{Request, Response};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
-/// Hard cap on concurrent connections (F-3 / DoS bound): a proxy flood
-/// (Omen ④) closes excess accepts immediately rather than spawning an
-/// unbounded number of connection threads.
-const MAX_CONNECTIONS: usize = 32;
-
-/// Connections over [`MAX_CONNECTIONS`] that may be refused at once with a
-/// close frame rather than dropped unanswered. Each refusal is bounded by the
-/// handshake timeout; past this many, excess accepts are dropped as before,
-/// so a flood still costs a bounded number of threads.
+/// Connections over [`ServerConfig::max_connections`] that may be refused at
+/// once with a close frame rather than dropped unanswered. Each refusal is
+/// bounded by the handshake timeout; past this many, excess accepts are
+/// dropped as before, so a flood still costs a bounded number of threads.
 const MAX_REFUSING_CONNECTIONS: usize = 4;
 
 /// Close reason sent with code 1013 (Try Again Later) to a connection
-/// refused at [`MAX_CONNECTIONS`].
+/// refused at [`ServerConfig::max_connections`].
 pub const TOO_MANY_CONNECTIONS_REASON: &str = "too many connections";
 
 /// Close reason sent with code 1009 (Message Too Big) when a control frame
 /// or message is over [`MAX_WS_FRAME_SIZE`]/[`MAX_WS_MESSAGE_SIZE`].
 pub const MESSAGE_TOO_BIG_REASON: &str = "message too big";
 
-/// How long a connection closed for an oversized frame keeps reading (and
-/// discarding) the rest of it, so closing the socket with unread input does
-/// not reset the connection before the client reads the close frame.
-const OVERSIZE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long [`close_and_drain`] keeps reading.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Most pane ids one `noa.subscribe` may filter on. Each id is kept per
 /// subscription and scanned on every broadcast while the connection map is
@@ -47,10 +40,10 @@ const OVERSIZE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SUBSCRIBE_PANE_IDS: usize = 1024;
 
 /// Per-remote-source-IP cap on concurrent connections, a subset of the global
-/// [`MAX_CONNECTIONS`] budget (LAN-exposure hardening). On a non-loopback
-/// (`server-bind = 0.0.0.0`) server, a single remote host — authenticated or
-/// not — otherwise races the whole 32-slot pool to exhaustion by opening
-/// connections faster than the hello deadline reclaims them, denying every
+/// [`ServerConfig::max_connections`] budget (LAN-exposure hardening). On a
+/// non-loopback (`server-bind = 0.0.0.0`) server, a single remote host —
+/// authenticated or not — otherwise races the whole pool to exhaustion by
+/// opening connections faster than the hello deadline reclaims them, denying every
 /// other client. Capping per source IP keeps one host from monopolizing the
 /// pool while still admitting one fully populated nine-pane Client Mode tab:
 /// every attached pane holds control + raw sockets and briefly opens a third
@@ -74,9 +67,6 @@ pub(crate) const MAX_WS_FRAME_SIZE: usize = 256 * 1024;
 const MAX_WS_WRITE_BUFFER_SIZE: usize = crate::attach::ATTACH_OUTPUT_CAPACITY_BYTES;
 /// Leaves room for tungstenite's frame header inside its 1 MiB write buffer.
 const MAX_WS_TEXT_PAYLOAD_SIZE: usize = MAX_WS_WRITE_BUFFER_SIZE - 1024;
-const MAX_RESIZE_COLS: u16 = 4096;
-const MAX_RESIZE_ROWS: u16 = 4096;
-const MAX_RESIZE_CELLS: u32 = 1024 * 1024;
 
 /// Per-read/write idle bound during the WS handshake — the ceiling any one
 /// `DeadlineStream` read/write call is ever given, even when more of the
@@ -92,19 +82,26 @@ const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// life of the process.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+const CONTROL_READ_POLL: Duration = Duration::from_millis(50);
+
 /// Stable close reason for attach authentication/protocol failures. The raw
 /// channel never carries JSON-RPC frames, so the noa error code is surfaced in
 /// a policy-violation close frame instead.
 pub const ATTACH_HANDSHAKE_CLOSE_REASON: &str = "-32008 attach handshake failure";
 
+pub const ATTACH_TAKEN_OVER_CLOSE_REASON: &str = "attach taken over by another client";
+
+pub const ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON: &str = "invalid attach acknowledgement";
+
 const ATTACH_PATH: &str = "/attach";
 const ATTACH_READ_POLL: Duration = Duration::from_millis(1);
+const ATTACH_INPUT_RETRY: Duration = Duration::from_millis(5);
 /// Bound one output-drain turn so a continuously refilled PTY queue cannot
 /// starve client input waiting on the same WebSocket.
 const ATTACH_OUTPUT_BYTES_PER_POLL: usize = 64 * 1024;
-/// Longest a parked raw connection sleeps before rechecking shutdown and its
-/// lease; output and client input wake it immediately.
-const ATTACH_PARK_POLL: Duration = Duration::from_millis(50);
+const ATTACH_FULL_SOCKET_POLL: Duration = Duration::from_millis(50);
 
 fn connection_ws_config() -> WebSocketConfig {
     #[allow(deprecated)]
@@ -121,12 +118,17 @@ fn connection_ws_config() -> WebSocketConfig {
 }
 
 use crate::attach::{
-    ATTACH_BINARY_CHUNK_BYTES, AttachOutputReceiver, AttachRegistry, AttachTryRecvError,
-    LeaseIdentity, ReserveError, output_channel,
+    ATTACH_BINARY_CHUNK_BYTES, AttachLease, AttachOutputReceiver, AttachRegistry,
+    AttachTryRecvError, LeaseIdentity, ReserveError, acknowledged_output_channel, output_channel,
 };
 use crate::auth::{Scope, ScopeSet, constant_time_eq};
-use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
+use crate::backend::{AttachSeed, IpcBackend, PaneRef, Reseed, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
+use crate::files::{CAPABILITY_HOST_FILES_V1, HostFiles};
+use crate::history::{CAPABILITY_STYLED_HISTORY_V1, HistoryPosition};
+use crate::layout::{
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutParams, WindowsListResult,
+};
 use crate::protocol::*;
 use crate::push::{
     AddSubscriptionError, Broadcaster, EventMask, PushQueue, QueuedNotification,
@@ -160,9 +162,12 @@ pub struct ServerConfig {
     /// tests shorten this to make the deadline observable without a real
     /// wait.
     pub handshake_timeout: Duration,
+    /// Counts control and raw attach connections together (F-3 / DoS bound).
+    pub max_connections: usize,
 }
 
 impl ServerConfig {
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 32;
     pub const DEFAULT_HELLO_DEADLINE: Duration = Duration::from_secs(10);
     pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
     pub const DEFAULT_BIND_ADDR: std::net::IpAddr =
@@ -177,6 +182,7 @@ pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
     broadcaster: Broadcaster,
     connection_count: Arc<AtomicUsize>,
+    control_connections: Arc<ControlConnections>,
     accept_thread: Option<JoinHandle<()>>,
     /// Shared with the accept thread. The handle keeps its own reference so
     /// the listener fd is guaranteed still open whenever
@@ -208,6 +214,15 @@ impl ServerHandle {
         self.connection_count.load(Ordering::SeqCst)
     }
 
+    pub fn control_connection_count(&self) -> usize {
+        self.control_connections.0.lock().unwrap().len()
+    }
+
+    fn end_control_connections(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.control_connections.stop_reading();
+    }
+
     /// Stop the accept loop: set the shutdown flag, unblock the blocking
     /// `accept()` (wake connection, falling back to force-closing the
     /// listener socket), and join the thread with a bounded timeout.
@@ -215,7 +230,7 @@ impl ServerHandle {
     /// `Drop` so tests can drive the wake-failure path with an unreachable
     /// `wake_addr`.
     fn stop_accept_thread(&mut self, wake_addr: std::net::SocketAddr) -> bool {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.end_control_connections();
         let Some(handle) = self.accept_thread.take() else {
             return true;
         };
@@ -338,6 +353,24 @@ impl Server {
         backend: Arc<dyn IpcBackend>,
         broadcaster: Broadcaster,
     ) -> io::Result<ServerHandle> {
+        Self::start_with(None, config, backend, broadcaster)
+    }
+
+    pub fn start_for_client(
+        client_name: String,
+        config: ServerConfig,
+        backend: Arc<dyn IpcBackend>,
+        broadcaster: Broadcaster,
+    ) -> io::Result<ServerHandle> {
+        Self::start_with(Some(client_name), config, backend, broadcaster)
+    }
+
+    fn start_with(
+        client_name: Option<String>,
+        config: ServerConfig,
+        backend: Arc<dyn IpcBackend>,
+        broadcaster: Broadcaster,
+    ) -> io::Result<ServerHandle> {
         if config.token.trim().is_empty() {
             // Defense in depth alongside `auth::load_or_create_token`'s
             // empty-token fallback (R-1): no call path can ever start a
@@ -361,10 +394,14 @@ impl Server {
         let allowed_scopes = config.allowed_scopes;
         let hello_deadline = config.hello_deadline;
         let handshake_timeout = config.handshake_timeout;
+        let max_connections = config.max_connections;
         let connection_count = Arc::new(AtomicUsize::new(0));
         let connection_count_handle = connection_count.clone();
+        let control_connections = Arc::<ControlConnections>::default();
+        let control_connections_handle = control_connections.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
-        let attach_registry = broadcaster.attach_registry();
+        let do_subscribers_rest = client_name.is_some();
+        let attach_registry = broadcaster.attach_registry().for_server(client_name);
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -372,6 +409,7 @@ impl Server {
         let broadcaster_loop = broadcaster.clone();
         let listener_loop = listener.clone();
         let accept_thread = thread::spawn(move || {
+            let mut open_streams: Vec<Weak<TcpStream>> = Vec::new();
             while !shutdown_loop.load(Ordering::SeqCst) {
                 match listener_loop.accept() {
                     Ok((stream, addr)) => {
@@ -387,7 +425,7 @@ impl Server {
                         // "gone"; past the few refusals allowed at once,
                         // close immediately rather than spawning a thread
                         // for them (F-3).
-                        if connection_count.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        if connection_count.fetch_add(1, Ordering::SeqCst) >= max_connections {
                             connection_count.fetch_sub(1, Ordering::SeqCst);
                             if refusing_count.fetch_add(1, Ordering::SeqCst)
                                 >= MAX_REFUSING_CONNECTIONS
@@ -422,11 +460,15 @@ impl Server {
                                 continue;
                             }
                         };
+                        let stream = Arc::new(stream);
+                        open_streams.retain(|open| open.strong_count() > 0);
+                        open_streams.push(Arc::downgrade(&stream));
                         let backend = backend.clone();
                         let token = token.clone();
                         let broadcaster = broadcaster_loop.clone();
                         let shutdown_conn = shutdown_loop.clone();
                         let connection_count = connection_count.clone();
+                        let control_connections = control_connections.clone();
                         let per_ip_counts = per_ip_counts.clone();
                         let attach_registry = attach_registry.clone();
                         thread::spawn(move || {
@@ -448,9 +490,11 @@ impl Server {
                                 broadcaster,
                                 shutdown_conn,
                                 connection_count,
+                                control_connections,
                                 per_ip_counts,
                                 ip_slot,
                                 attach_registry,
+                                do_subscribers_rest,
                             ) {
                                 log::debug!("noa-ipc: connection ended: {err}");
                             }
@@ -473,6 +517,8 @@ impl Server {
                     }
                 }
             }
+            disconnect_after_grace(open_streams);
+            release_leases(attach_registry, backend);
         });
 
         Ok(ServerHandle {
@@ -481,9 +527,39 @@ impl Server {
             shutdown,
             broadcaster,
             connection_count: connection_count_handle,
+            control_connections: control_connections_handle,
             accept_thread: Some(accept_thread),
             listener,
         })
+    }
+}
+
+fn release_leases(registry: AttachRegistry, backend: Arc<dyn IpcBackend>) {
+    thread::spawn(move || {
+        for identity in registry.stop() {
+            let _ = backend.detach_attach(identity.pane, identity.generation);
+        }
+    });
+}
+
+fn disconnect_after_grace(mut open_streams: Vec<Weak<TcpStream>>) {
+    open_streams.retain(|open| open.strong_count() > 0);
+    if open_streams.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        thread::sleep(SHUTDOWN_GRACE);
+        for stream in open_streams.iter().filter_map(Weak::upgrade) {
+            disconnect(&stream);
+        }
+    });
+}
+
+/// RFC 1122, 4.2.2.13: a connection that is closed with unread input is reset, and the peer
+/// loses what was still on its way to it. A shutdown discards that input first.
+fn disconnect(stream: &TcpStream) {
+    if let Err(err) = stream.shutdown(Shutdown::Both) {
+        log::debug!("noa-ipc: connection already closed at shutdown: {err}");
     }
 }
 
@@ -540,7 +616,9 @@ struct Session {
     auth_failed: bool,
     granted_scopes: ScopeSet,
     attach_authority: String,
-    attach_leases: HashMap<PaneRef, LeaseIdentity>,
+    attach_leases: HashMap<PaneRef, AttachLease>,
+    backend_session: Option<Box<dyn Send>>,
+    files: Option<Box<dyn HostFiles>>,
 }
 
 enum ConnectionRoute {
@@ -570,6 +648,8 @@ enum StreamMode {
         deadline: Instant,
     },
     Connected,
+    #[cfg(unix)]
+    ReadsWhatHasArrived,
 }
 
 /// Wraps the raw `TcpStream` so every read/write during the WS handshake is
@@ -584,21 +664,25 @@ enum StreamMode {
 /// before delegating.
 ///
 /// After a successful handshake, [`DeadlineStream::mark_connected`] switches
-/// this to a plain pass-through with the connection's normal fixed
-/// read-poll (50ms) and write (`WRITE_TIMEOUT`, R-4) timeouts, set once
-/// rather than recomputed per call.
+/// this to a plain pass-through with the connection's read-poll
+/// (`CONTROL_READ_POLL`, none once hello is done and nothing is subscribed)
+/// and write (`WRITE_TIMEOUT`, R-4) timeouts, not recomputed per call.
 struct DeadlineStream {
-    inner: TcpStream,
+    inner: Arc<TcpStream>,
     mode: StreamMode,
+    #[cfg(test)]
+    returned_reads: Arc<AtomicUsize>,
 }
 
 impl DeadlineStream {
-    fn new_handshake(inner: TcpStream, timeout: Duration) -> Self {
+    fn new_handshake(inner: impl Into<Arc<TcpStream>>, timeout: Duration) -> Self {
         DeadlineStream {
-            inner,
+            inner: inner.into(),
             mode: StreamMode::Handshake {
                 deadline: Instant::now() + timeout,
             },
+            #[cfg(test)]
+            returned_reads: Arc::default(),
         }
     }
 
@@ -624,19 +708,17 @@ impl DeadlineStream {
         self.mode = StreamMode::AwaitingHello {
             deadline: hello_deadline,
         };
-        self.inner
-            .set_read_timeout(Some(Duration::from_millis(50)))?;
+        self.inner.set_read_timeout(Some(CONTROL_READ_POLL))?;
         // R-4: a bounded write timeout for the connection's whole life, not
         // just the handshake — see `WRITE_TIMEOUT`'s doc comment.
         self.inner.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(())
     }
 
-    /// Lifts the hello deadline once the session is authenticated.
-    fn mark_hello_done(&mut self) {
-        if matches!(self.mode, StreamMode::AwaitingHello { .. }) {
-            self.mode = StreamMode::Connected;
-        }
+    fn mark_hello_done(&mut self, is_subscribed: bool) -> io::Result<()> {
+        self.mode = StreamMode::Connected;
+        let poll = is_subscribed.then_some(CONTROL_READ_POLL);
+        self.inner.set_read_timeout(poll)
     }
 
     #[cfg(unix)]
@@ -654,6 +736,25 @@ impl DeadlineStream {
             .set_write_timeout(Some(crate::attach::ATTACH_BACKPRESSURE_TIMEOUT))?;
         Ok(())
     }
+
+    fn never_wait_to_write(&self) -> io::Result<()> {
+        self.inner.set_write_timeout(Some(ATTACH_READ_POLL))
+    }
+
+    #[cfg(unix)]
+    fn leave_waiting_to(&mut self, receiver: &AttachOutputReceiver) {
+        if receiver.can_sleep() {
+            self.never_wait_to_read();
+        }
+    }
+
+    #[cfg(unix)]
+    fn never_wait_to_read(&mut self) {
+        self.mode = StreamMode::ReadsWhatHasArrived;
+    }
+
+    #[cfg(not(unix))]
+    fn never_wait_to_read(&mut self) {}
 }
 
 impl io::Read for DeadlineStream {
@@ -666,9 +767,22 @@ impl io::Read for DeadlineStream {
                     "hello deadline exceeded",
                 ));
             }
+            #[cfg(unix)]
+            StreamMode::ReadsWhatHasArrived
+                if !crate::rest::has_something_to_read(self.park_handle()) =>
+            {
+                #[cfg(test)]
+                self.returned_reads.fetch_add(1, Ordering::SeqCst);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             StreamMode::AwaitingHello { .. } | StreamMode::Connected => {}
+            #[cfg(unix)]
+            StreamMode::ReadsWhatHasArrived => {}
         }
-        self.inner.read(buf)
+        let read = (&*self.inner).read(buf);
+        #[cfg(test)]
+        self.returned_reads.fetch_add(1, Ordering::SeqCst);
+        read
     }
 }
 
@@ -677,11 +791,11 @@ impl io::Write for DeadlineStream {
         if let StreamMode::Handshake { deadline } = self.mode {
             self.arm_handshake(deadline)?;
         }
-        self.inner.write(buf)
+        (&*self.inner).write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        (&*self.inner).flush()
     }
 }
 
@@ -717,6 +831,35 @@ impl Drop for ConnectionGuard {
             release_ip_slot(&self.per_ip_counts, ip);
         }
         self.connection_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct ControlConnections(Mutex<HashMap<u64, Arc<TcpStream>>>);
+
+impl ControlConnections {
+    fn begin(self: Arc<Self>, conn_id: u64, stream: Arc<TcpStream>) -> ControlConnection {
+        self.0.lock().unwrap().insert(conn_id, stream);
+        ControlConnection { all: self, conn_id }
+    }
+
+    fn stop_reading(&self) {
+        for stream in self.0.lock().unwrap().values() {
+            if let Err(err) = stream.shutdown(Shutdown::Read) {
+                log::debug!("noa-ipc: connection already closed at shutdown: {err}");
+            }
+        }
+    }
+}
+
+struct ControlConnection {
+    all: Arc<ControlConnections>,
+    conn_id: u64,
+}
+
+impl Drop for ControlConnection {
+    fn drop(&mut self) {
+        self.all.0.lock().unwrap().remove(&self.conn_id);
     }
 }
 
@@ -766,7 +909,7 @@ fn authority_host(authority: &str) -> &str {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     backend: Arc<dyn IpcBackend>,
     token: Arc<String>,
     allowed_scopes: ScopeSet,
@@ -775,9 +918,11 @@ fn handle_connection(
     broadcaster: Broadcaster,
     shutdown: Arc<AtomicBool>,
     connection_count: Arc<AtomicUsize>,
+    control_connections: Arc<ControlConnections>,
     per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip_slot: Option<IpAddr>,
     attach_registry: AttachRegistry,
+    do_subscribers_rest: bool,
 ) -> io::Result<()> {
     let mut guard = ConnectionGuard {
         broadcaster: broadcaster.clone(),
@@ -846,6 +991,7 @@ fn handle_connection(
             ws.get_mut().mark_connected(connected_at + hello_deadline)?;
             let (conn_id, queue) = broadcaster.register_connection();
             guard.conn_id = Some(conn_id);
+            let _listed = control_connections.begin(conn_id, ws.get_ref().inner.clone());
             let mut session = Session {
                 hello_done: false,
                 header_authed: header_authed.load(Ordering::SeqCst),
@@ -853,6 +999,8 @@ fn handle_connection(
                 granted_scopes: ScopeSet::empty(),
                 attach_authority: authority,
                 attach_leases: HashMap::new(),
+                backend_session: None,
+                files: None,
             };
             let result = run_connection_loop(
                 &mut ws,
@@ -867,14 +1015,16 @@ fn handle_connection(
                 &shutdown,
                 connected_at,
                 hello_deadline,
+                do_subscribers_rest,
             );
             // Attach reservations and leases belong to the control session
             // that requested them. Once it ends — the client left, or a
             // config reload rotated the token or narrowed the scopes — an
             // unredeemed token must not still open a raw channel, and an
             // active one must not outlive the grant it was issued under.
-            for identity in session.attach_leases.into_values() {
-                if attach_registry.release_generation(identity) {
+            for lease in session.attach_leases.into_values() {
+                if attach_registry.release(&lease) {
+                    let identity = lease.identity;
                     let _ = backend.detach_attach(identity.pane, identity.generation);
                 }
             }
@@ -907,6 +1057,7 @@ fn run_connection_loop(
     shutdown: &Arc<AtomicBool>,
     connected_at: Instant,
     hello_deadline: Duration,
+    do_subscribers_rest: bool,
 ) -> io::Result<()> {
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -954,7 +1105,11 @@ fn run_connection_loop(
                     return Ok(());
                 }
                 if session.hello_done {
-                    ws.get_mut().mark_hello_done();
+                    let is_subscribed = broadcaster.has_subscription(conn_id);
+                    ws.get_mut().mark_hello_done(is_subscribed)?;
+                    if do_subscribers_rest && is_subscribed && queue.can_end_a_sleep() {
+                        ws.get_mut().never_wait_to_read();
+                    }
                 }
             }
             Ok(Message::Ping(payload)) => {
@@ -968,7 +1123,11 @@ fn run_connection_loop(
             {
                 // Plain 50ms read-poll timeout (or a write timing out, R-4) —
                 // the hello-deadline check now lives at the top of the loop,
-                // so this arm only needs to keep polling.
+                // so this arm only needs to poll again or sleep.
+                #[cfg(unix)]
+                if matches!(ws.get_ref().mode, StreamMode::ReadsWhatHasArrived) {
+                    queue.sleep_until_a_push_or_input(ws.get_ref().park_handle());
+                }
                 continue;
             }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
@@ -980,8 +1139,8 @@ fn run_connection_loop(
     }
 }
 
-/// Answers a connection over [`MAX_CONNECTIONS`]: complete the handshake
-/// (bounded by `handshake_timeout`), close with 1013 Try Again Later, and
+/// Answers a connection over [`ServerConfig::max_connections`]: complete the
+/// handshake (bounded by `handshake_timeout`), close with 1013 Try Again Later, and
 /// read until the client's close reply so the request it already sent does
 /// not reset the socket under the close frame.
 fn refuse_connection(stream: TcpStream, handshake_timeout: Duration) -> io::Result<()> {
@@ -1003,28 +1162,41 @@ fn refuse_connection(stream: TcpStream, handshake_timeout: Duration) -> io::Resu
     Ok(())
 }
 
-/// Ends a control connection whose client sent a frame or message over the
-/// size bounds: close with 1009 Message Too Big, then discard the rest of
-/// the oversized frame (for at most [`OVERSIZE_DRAIN_TIMEOUT`]) so closing
-/// with unread input does not reset the socket before the client has read
-/// the close frame.
 fn close_too_big(ws: &mut tungstenite::WebSocket<DeadlineStream>) -> io::Result<()> {
+    close_and_drain(ws, CloseCode::Size, MESSAGE_TOO_BIG_REASON)
+}
+
+fn close_taken_over(ws: &mut tungstenite::WebSocket<DeadlineStream>) -> io::Result<()> {
+    close_and_drain(ws, CloseCode::Policy, ATTACH_TAKEN_OVER_CLOSE_REASON)
+}
+
+/// Closes a connection whose client may still be sending, then discards its
+/// input (for at most [`CLOSE_DRAIN_TIMEOUT`]) so closing with unread input
+/// does not reset the socket before the client has read the close frame.
+fn close_and_drain(
+    ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    code: CloseCode,
+    reason: &'static str,
+) -> io::Result<()> {
     let frame = CloseFrame {
-        code: CloseCode::Size,
-        reason: Cow::Borrowed(MESSAGE_TOO_BIG_REASON),
+        code,
+        reason: Cow::Borrowed(reason),
     };
     match ws.close(Some(frame)) {
         Ok(()) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {}
         Err(err) => return Err(ws_err_to_io(err)),
     }
+    ws.get_ref()
+        .inner
+        .set_read_timeout(Some(CONTROL_READ_POLL))?;
     // Read the raw socket, not through the `DeadlineStream`, whose expired
-    // hello deadline would fail every read at once; its 50 ms read timeout
-    // paces the loop.
-    let raw = &mut ws.get_mut().inner;
-    let deadline = Instant::now() + OVERSIZE_DRAIN_TIMEOUT;
+    // hello deadline would fail every read at once; its read timeout paces
+    // the loop.
+    let mut raw = &*ws.get_ref().inner;
+    let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
     let mut buf = [0u8; 64 * 1024];
     while Instant::now() < deadline {
-        match io::Read::read(raw, &mut buf) {
+        match io::Read::read(&mut raw, &mut buf) {
             Ok(0) => break,
             Ok(_) => {}
             Err(err)
@@ -1058,39 +1230,63 @@ fn run_attach_connection(
     registry: &AttachRegistry,
     shutdown: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let Some(identity) = authenticate_attach(ws, registry, shutdown)? else {
+    let Some(lease) = authenticate_attach(ws, registry, shutdown)? else {
         return Ok(());
     };
-    let _lease = ActiveAttachGuard {
+    let identity = lease.identity;
+    let _guard = ActiveAttachGuard {
         registry: registry.clone(),
         backend: backend.clone(),
         identity,
     };
 
-    let (output, receiver) = output_channel();
+    let (output, receiver) = if lease.acknowledges {
+        acknowledged_output_channel()
+    } else {
+        output_channel()
+    };
+    lease.wake_at_its_end(&receiver);
     // The backend performs raw-tap registration and seed snapshot atomically.
     // Only after it returns do we touch the socket, so a Terminal lock held by
     // the application can never include a WebSocket write.
-    // Registration runs under the registry lock, like `noa.resizePane`: the
-    // control session can end between authentication and this call, and its
-    // release must either see the tap registered (and detach it) or win the
-    // lock first so a stale generation is never registered at all.
     let opened = registry.with_current_lease(identity, || {
         backend.open_attach(identity.pane, identity.generation, output)
     });
-    let Some(Ok(seed)) = opened else {
+    let Some(opened) = opened else {
+        let _ = backend.detach_attach(identity.pane, identity.generation);
+        return if lease.was_taken_over() {
+            close_taken_over(ws)
+        } else {
+            close_attach_failure(ws)
+        };
+    };
+    let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
-    send_attach_seed(ws, &seed)?;
-
-    run_raw_loop(ws, backend, registry, shutdown, identity, receiver)
+    #[cfg(unix)]
+    ws.get_mut().leave_waiting_to(&receiver);
+    let served = if lease.acknowledges {
+        ws.get_ref().never_wait_to_write()?;
+        let served =
+            run_acknowledged_loop(ws, backend, registry, shutdown, &lease, &receiver, &seed);
+        ws.get_mut().mark_attach_connected()?;
+        served
+    } else {
+        send_attach_seed(ws, &seed.bytes)
+            .and_then(|()| run_raw_loop(ws, backend, registry, shutdown, identity, receiver))
+    };
+    if lease.was_taken_over() {
+        return close_taken_over(ws);
+    }
+    disconnect(&ws.get_ref().inner);
+    served
 }
 
 fn authenticate_attach(
     ws: &mut tungstenite::WebSocket<DeadlineStream>,
     registry: &AttachRegistry,
     shutdown: &Arc<AtomicBool>,
-) -> io::Result<Option<LeaseIdentity>> {
+) -> io::Result<Option<AttachLease>> {
     let deadline = Instant::now() + crate::attach::ATTACH_TOKEN_TTL;
     loop {
         if shutdown.load(Ordering::SeqCst) || Instant::now() >= deadline {
@@ -1100,7 +1296,7 @@ fn authenticate_attach(
         match ws.read() {
             Ok(Message::Binary(presented)) => {
                 return match registry.authenticate(&presented) {
-                    Ok(identity) => Ok(Some(identity)),
+                    Ok(lease) => Ok(Some(lease)),
                     Err(_) => {
                         close_attach_failure(ws)?;
                         Ok(None)
@@ -1137,6 +1333,7 @@ fn run_raw_loop(
     // A socket read returning `WouldBlock` proves tungstenite holds no buffered
     // frame, so only then is it safe to sleep on the socket.
     let mut socket_ready = true;
+    let mut without_room: Option<(Vec<u8>, Instant)> = None;
     loop {
         if shutdown.load(Ordering::SeqCst) || !registry.is_active(identity) {
             return Ok(());
@@ -1146,18 +1343,30 @@ fn run_raw_loop(
             return Ok(());
         }
 
+        if let Some((bytes, until)) = &without_room {
+            match backend.write_attach(identity.pane, identity.generation, bytes) {
+                Ok(()) => without_room = None,
+                Err(IpcError::NotReady(_)) if Instant::now() < *until => {
+                    std::thread::sleep(ATTACH_INPUT_RETRY);
+                }
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+
         if !socket_ready {
-            socket_ready = receiver.park(ws.get_ref().park_handle(), ATTACH_PARK_POLL);
+            socket_ready = receiver.park(ws.get_ref().park_handle(), Duration::MAX);
             continue;
         }
 
         match ws.read() {
             Ok(Message::Binary(bytes)) => {
-                if backend
-                    .write_attach(identity.pane, identity.generation, &bytes)
-                    .is_err()
-                {
-                    return Ok(());
+                match backend.write_attach(identity.pane, identity.generation, &bytes) {
+                    Ok(()) => {}
+                    Err(IpcError::NotReady(_)) => {
+                        without_room = Some((bytes, Instant::now() + WRITE_TIMEOUT));
+                    }
+                    Err(_) => return Ok(()),
                 }
             }
             Ok(Message::Ping(payload)) => {
@@ -1181,6 +1390,201 @@ fn run_raw_loop(
             Err(err) => return Err(ws_err_to_io(err)),
         }
     }
+}
+
+fn run_acknowledged_loop(
+    ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    backend: &Arc<dyn IpcBackend>,
+    registry: &AttachRegistry,
+    shutdown: &AtomicBool,
+    lease: &AttachLease,
+    receiver: &AttachOutputReceiver,
+    first_seed: &AttachSeed,
+) -> io::Result<()> {
+    let identity = lease.identity;
+    let told = |history: Option<HistoryPosition>| history.filter(|_| lease.is_told_history);
+    receiver.give_first_seed(first_seed.bytes.len());
+    let mut outgoing = Outgoing::default();
+    if let Some(history) = told(first_seed.history) {
+        outgoing.push_text(&AttachSeedHistory { history });
+    }
+    outgoing.push_binary(&first_seed.bytes);
+    outgoing.frames.push_back(Message::Binary(Vec::new()));
+    let mut socket_ready = true;
+    let mut without_room: Option<(Vec<u8>, Instant)> = None;
+    loop {
+        if shutdown.load(Ordering::SeqCst) || !registry.is_active(identity) {
+            return Ok(());
+        }
+        if receiver.repaint_due_in(Instant::now()) == Some(Duration::ZERO) {
+            match backend.reseed_attach(identity.pane, identity.generation) {
+                Ok(Reseed::Seed { seed, cols, rows }) => {
+                    outgoing.push_text(&AttachRepaint {
+                        seed_bytes: seed.bytes.len() as u64,
+                        cols,
+                        rows,
+                        history: told(seed.history),
+                    });
+                    outgoing.push_binary(&seed.bytes);
+                }
+                Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries) => receiver.postpone_repaint(),
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+
+        let sending = outgoing.send(ws, receiver)?;
+        if matches!(sending, Sending::Closed) {
+            return Ok(());
+        }
+        if let Some((bytes, until)) = &without_room {
+            match backend.write_attach(identity.pane, identity.generation, bytes) {
+                Ok(()) => without_room = None,
+                Err(IpcError::NotReady(_)) if Instant::now() < *until => {
+                    std::thread::sleep(ATTACH_INPUT_RETRY);
+                }
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+
+        if !socket_ready {
+            let repaint_due_in = receiver
+                .repaint_due_in(Instant::now())
+                .unwrap_or(Duration::MAX);
+            let socket = ws.get_ref().park_handle();
+            socket_ready = match sending {
+                Sending::SocketIsFull => receiver
+                    .park_until_writable(socket, ATTACH_FULL_SOCKET_POLL.min(repaint_due_in)),
+                Sending::MoreIsReady => receiver.park_until_writable(socket, Duration::ZERO),
+                Sending::AllIsSent | Sending::Closed => receiver.park(socket, repaint_due_in),
+            };
+            continue;
+        }
+
+        match ws.read() {
+            Ok(Message::Binary(bytes)) => {
+                match backend.write_attach(identity.pane, identity.generation, &bytes) {
+                    Ok(()) => {}
+                    Err(IpcError::NotReady(_)) => {
+                        without_room = Some((bytes, Instant::now() + WRITE_TIMEOUT));
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+            Ok(Message::Text(text)) => {
+                outgoing.finish_writing(ws)?;
+                let valid = parse_attach_frame(&text).filter(|it: &AttachAcknowledgement| {
+                    it.applied_bytes <= outgoing.sent_bytes
+                        && receiver.acknowledge(it.applied_bytes)
+                });
+                let Some(acknowledgement) = valid else {
+                    ws.get_mut().mark_attach_connected()?;
+                    return close_and_drain(
+                        ws,
+                        CloseCode::Protocol,
+                        ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON,
+                    );
+                };
+                if acknowledgement.asks_for_a_repaint {
+                    receiver.leave_behind();
+                }
+            }
+            Ok(Message::Ping(_) | Message::Pong(_)) => {}
+            Ok(Message::Close(_)) => return Ok(()),
+            Ok(Message::Frame(_)) => return close_attach_failure(ws),
+            Err(tungstenite::Error::Io(err)) if would_block(&err) => socket_ready = false,
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return Ok(());
+            }
+            Err(err) => return Err(ws_err_to_io(err)),
+        }
+    }
+}
+
+enum Sending {
+    AllIsSent,
+    MoreIsReady,
+    SocketIsFull,
+    Closed,
+}
+
+#[derive(Default)]
+struct Outgoing {
+    frames: VecDeque<Message>,
+    bytes_being_written: u64,
+    sent_bytes: u64,
+}
+
+impl Outgoing {
+    fn push_binary(&mut self, bytes: &[u8]) {
+        let chunks = bytes.chunks(ATTACH_BINARY_CHUNK_BYTES);
+        self.frames
+            .extend(chunks.map(|chunk| Message::Binary(chunk.to_vec())));
+    }
+
+    fn push_text(&mut self, told: &impl serde::Serialize) {
+        let told = serde_json::to_string(told).expect("numbers serialize");
+        self.frames.push_back(Message::Text(told));
+    }
+
+    fn finish_writing(
+        &mut self,
+        ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    ) -> io::Result<bool> {
+        let is_finished = is_written(ws.flush())?;
+        if is_finished {
+            self.sent_bytes += std::mem::take(&mut self.bytes_being_written);
+        }
+        Ok(is_finished)
+    }
+
+    fn send(
+        &mut self,
+        ws: &mut tungstenite::WebSocket<DeadlineStream>,
+        receiver: &AttachOutputReceiver,
+    ) -> io::Result<Sending> {
+        let sent_before = self.sent_bytes;
+        loop {
+            if !self.finish_writing(ws)? {
+                return Ok(Sending::SocketIsFull);
+            }
+            if self.sent_bytes - sent_before >= ATTACH_OUTPUT_BYTES_PER_POLL as u64 {
+                return Ok(Sending::MoreIsReady);
+            }
+            if self.frames.is_empty() {
+                match receiver.try_recv() {
+                    Ok(bytes) if bytes.len() <= ATTACH_BINARY_CHUNK_BYTES => {
+                        self.frames.push_back(Message::Binary(bytes));
+                    }
+                    Ok(bytes) => self.push_binary(&bytes),
+                    Err(AttachTryRecvError::Empty) => return Ok(Sending::AllIsSent),
+                    Err(AttachTryRecvError::Closed) => return Ok(Sending::Closed),
+                }
+            }
+            if let Some(frame) = self.frames.pop_front() {
+                if let Message::Binary(bytes) = &frame {
+                    self.bytes_being_written = bytes.len() as u64;
+                }
+                is_written(ws.write(frame))?;
+            }
+        }
+    }
+}
+
+fn is_written(result: Result<(), tungstenite::Error>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(tungstenite::Error::Io(err)) if would_block(&err) => Ok(false),
+        Err(err) => Err(ws_err_to_io(err)),
+    }
+}
+
+fn would_block(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// [`send_attach_binary`] for an owned chunk: the usual pty read fits one
@@ -1302,6 +1706,23 @@ fn notification_text(item: QueuedNotification) -> String {
                 pane_id: WireId(pane_id),
             },
         }),
+        QueuedNotification::Layout {
+            windows,
+            removed_window_group_ids,
+            dropped,
+            ..
+        } => serde_json::to_string(&NotificationEnvelope {
+            jsonrpc: "2.0",
+            method: "noa.layout",
+            params: LayoutParams {
+                dropped,
+                removed_window_group_ids: removed_window_group_ids
+                    .into_iter()
+                    .map(WireId)
+                    .collect(),
+                windows,
+            },
+        }),
     }
     .unwrap_or_default()
 }
@@ -1397,7 +1818,15 @@ fn parse_named_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T
 
 impl From<IpcError> for RpcFail {
     fn from(err: IpcError) -> Self {
-        RpcFail::new(err.code(), err.to_string())
+        let data = match &err {
+            IpcError::StaleRevision { current } => Some(serde_json::json!({ "revision": current })),
+            IpcError::ProgramsRunning { panes } => Some(serde_json::json!({ "panes": panes })),
+            _ => None,
+        };
+        RpcFail {
+            data,
+            ..RpcFail::new(err.code(), err.to_string())
+        }
     }
 }
 
@@ -1650,6 +2079,10 @@ fn dispatch(
                 require_scope(session, Scope::Read)?;
                 handle_get_grid(backend, req.params)
             }
+            "noa.getHistory" => {
+                require_scope(session, Scope::Read)?;
+                crate::history::answer(backend.as_ref(), req.params).map_err(Into::into)
+            }
             "noa.sendText" => {
                 require_scope(session, Scope::Input)?;
                 handle_send_text(backend, req.params)
@@ -1682,6 +2115,10 @@ fn dispatch(
                 require_scope(session, Scope::Attach)?;
                 handle_resize_pane(backend, attach_registry, session, req.params)
             }
+            "noa.takeAsks" => {
+                require_scope(session, Scope::Attach)?;
+                handle_take_asks(backend, attach_registry, session, req.params)
+            }
             "noa.subscribe" => {
                 require_scope(session, Scope::Read)?;
                 handle_subscribe(broadcaster, conn_id, req.params)
@@ -1693,6 +2130,26 @@ fn dispatch(
             "noa.unsubscribe" => {
                 require_scope(session, Scope::Read)?;
                 handle_unsubscribe(broadcaster, conn_id, req.params)
+            }
+            "noa.windows.list" => {
+                require_scope(session, Scope::Read)?;
+                require_remote_windows(backend)?;
+                let windows = broadcaster.list_windows_for(conn_id, || backend.list_windows())?;
+                Ok(serde_json::to_value(WindowsListResult { windows }).unwrap())
+            }
+            "noa.layout.apply" => {
+                require_scope(session, Scope::Control)?;
+                require_remote_windows(backend)?;
+                handle_apply_layout(backend, session, req.params)
+            }
+            "noa.statFile" | "noa.readFile" | "noa.storeFile" | "noa.setClipboardImage" => {
+                let permitted = require_scope(session, Scope::Input);
+                let files = session
+                    .files
+                    .as_deref_mut()
+                    .ok_or_else(|| RpcFail::unknown_method(&req.method))?;
+                permitted?;
+                crate::files::answer(files, &req.method, req.params).map_err(Into::into)
             }
             // Scope first, as for every other method: an unauthorized caller
             // gets -32003, not param validation details.
@@ -1771,6 +2228,10 @@ fn handle_hello(
     session.hello_done = true;
     let requested = ScopeSet::from_strings(&hello.scopes);
     session.granted_scopes = requested.intersection(allowed_scopes);
+    if session.backend_session.is_none() {
+        session.backend_session = Some(backend.open_session());
+        session.files = backend.open_files();
+    }
 
     let result = HelloResult {
         protocol_version: PROTOCOL_VERSION,
@@ -1781,8 +2242,12 @@ fn handle_hello(
             .iter()
             .copied()
             .chain(backend.capabilities())
+            .chain(session.files.as_ref().map(|_| CAPABILITY_HOST_FILES_V1))
             .map(str::to_owned)
             .collect(),
+        home_dir: backend
+            .home_dir()
+            .filter(|_| session.granted_scopes.contains(Scope::Read)),
     };
     success_response(&id, &serde_json::to_value(result).unwrap())
 }
@@ -2031,6 +2496,38 @@ fn handle_close_pane(
     Ok(serde_json::to_value(OkResult::ok()).unwrap())
 }
 
+fn require_remote_windows(backend: &Arc<dyn IpcBackend>) -> Result<(), RpcFail> {
+    if backend
+        .capabilities()
+        .contains(&CAPABILITY_REMOTE_WINDOWS_V1)
+    {
+        Ok(())
+    } else {
+        Err(RpcFail::new(
+            ErrorCode::Unsupported,
+            format!("this server does not have {CAPABILITY_REMOTE_WINDOWS_V1}"),
+        ))
+    }
+}
+
+fn handle_apply_layout(
+    backend: &Arc<dyn IpcBackend>,
+    session: &Session,
+    params: Value,
+) -> Result<Value, RpcFail> {
+    if !params.get("change").is_some_and(Value::is_object) {
+        return Err(RpcFail::invalid_params());
+    }
+    let p: ApplyLayoutParams = parse_named_params(params)?;
+    if p.change.needs_input() {
+        require_scope(session, Scope::Input)?;
+    }
+    p.validate()
+        .map_err(|reason| RpcFail::new(ErrorCode::InvalidParams, reason))?;
+    let applied = backend.apply_layout(p.window_group_id.0, p.expected_revision, p.change)?;
+    Ok(serde_json::to_value(applied).unwrap())
+}
+
 fn handle_attach(
     backend: &Arc<dyn IpcBackend>,
     attach_registry: &AttachRegistry,
@@ -2039,21 +2536,47 @@ fn handle_attach(
 ) -> Result<Value, RpcFail> {
     let p: AttachParams = serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
     backend.validate_attach(p.pane_id.0)?;
-    let reservation = attach_registry
-        .reserve(p.pane_id.0)
-        .map_err(|err| match err {
-            ReserveError::Conflict => RpcFail::new(
-                ErrorCode::AttachConflict,
-                "pane already has an attach lease",
+    let reserved = if p.takeover {
+        attach_registry.take_over(p.pane_id.0)
+    } else {
+        attach_registry.reserve(p.pane_id.0)
+    };
+    let reservation = reserved.map_err(|err| match err {
+        ReserveError::Conflict { holder } => RpcFail {
+            code: ErrorCode::AttachConflict,
+            message: "pane already has an attach lease".to_string(),
+            data: Some(
+                serde_json::to_value(AttachConflictData {
+                    takeover: true,
+                    holder,
+                })
+                .unwrap(),
             ),
-        })?;
-    session
-        .attach_leases
-        .insert(p.pane_id.0, reservation.identity);
+        },
+        ReserveError::ServerStopped => RpcFail::new(ErrorCode::Internal, "server is shutting down"),
+    })?;
+    let identity = reservation.lease.identity;
+    let capabilities = backend.capabilities();
+    let acknowledge = p.acknowledge && capabilities.contains(&CAPABILITY_ATTACH_ACKNOWLEDGE);
+    let history = acknowledge && p.history && capabilities.contains(&CAPABILITY_STYLED_HISTORY_V1);
+    if acknowledge {
+        attach_registry.expect_acknowledgements(identity, history);
+    }
+    if p.takeover
+        && let Err(error) = backend.hand_over_attach(identity.pane, identity.generation)
+    {
+        if attach_registry.release_generation(identity) {
+            let _ = backend.detach_attach(identity.pane, identity.generation);
+        }
+        return Err(error.into());
+    }
+    session.attach_leases.insert(p.pane_id.0, reservation.lease);
     let attach_url = format!("ws://{}{ATTACH_PATH}", session.attach_authority);
     Ok(serde_json::to_value(AttachResult {
         attach_token: reservation.token,
         attach_url,
+        acknowledge,
+        history,
     })
     .unwrap())
 }
@@ -2065,9 +2588,10 @@ fn handle_detach(
     params: Value,
 ) -> Result<Value, RpcFail> {
     let p: DetachParams = serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
-    if let Some(identity) = session.attach_leases.remove(&p.pane_id.0)
-        && attach_registry.release_generation(identity)
+    if let Some(lease) = session.attach_leases.remove(&p.pane_id.0)
+        && attach_registry.release(&lease)
     {
+        let identity = lease.identity;
         backend.detach_attach(identity.pane, identity.generation)?;
     }
     Ok(serde_json::to_value(OkResult::ok()).unwrap())
@@ -2081,36 +2605,54 @@ fn handle_resize_pane(
 ) -> Result<Value, RpcFail> {
     let p: ResizePaneParams =
         serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
-    if p.cols == 0
-        || p.rows == 0
-        || p.cols > MAX_RESIZE_COLS
-        || p.rows > MAX_RESIZE_ROWS
-        || u32::from(p.cols)
-            .checked_mul(u32::from(p.rows))
-            .is_none_or(|cells| cells > MAX_RESIZE_CELLS)
-    {
+    if !is_grid_size(p.cols, p.rows) {
         return Err(RpcFail::invalid_params());
     }
-    let identity = session
-        .attach_leases
-        .get(&p.pane_id.0)
-        .copied()
-        .ok_or_else(|| {
-            RpcFail::new(
-                ErrorCode::AttachConflict,
-                "control session does not own the attach lease",
-            )
-        })?;
-    let resize = attach_registry.with_current_lease(identity, || {
-        backend.resize_pane(p.pane_id.0, p.cols, p.rows)
-    });
-    let Some(resize) = resize else {
+    with_own_lease(attach_registry, session, p.pane_id.0, |generation| {
+        backend.resize_pane(p.pane_id.0, generation, p.cols, p.rows)
+    })
+}
+
+fn handle_take_asks(
+    backend: &Arc<dyn IpcBackend>,
+    attach_registry: &AttachRegistry,
+    session: &Session,
+    params: Value,
+) -> Result<Value, RpcFail> {
+    let p: TakeAsksParams = parse_named_params(params)?;
+    with_own_lease(attach_registry, session, p.pane_id.0, |generation| {
+        backend.take_asks(p.pane_id.0, generation, p.colors)
+    })
+}
+
+fn with_own_lease(
+    attach_registry: &AttachRegistry,
+    session: &Session,
+    pane: PaneRef,
+    operation: impl FnOnce(u64) -> Result<(), IpcError>,
+) -> Result<Value, RpcFail> {
+    let lease = session.attach_leases.get(&pane).ok_or_else(|| {
+        RpcFail::new(
+            ErrorCode::AttachConflict,
+            "control session does not own the attach lease",
+        )
+    })?;
+    let identity = lease.identity;
+    let done = attach_registry.with_current_lease(identity, || operation(identity.generation));
+    let Some(done) = done else {
+        if lease.was_taken_over() {
+            return Err(RpcFail {
+                code: ErrorCode::AttachConflict,
+                message: ATTACH_TAKEN_OVER_CLOSE_REASON.to_string(),
+                data: Some(serde_json::to_value(LeaseLostData { taken_over: true }).unwrap()),
+            });
+        }
         return Err(RpcFail::new(
             ErrorCode::AttachConflict,
             "control session does not own the current attach lease",
         ));
     };
-    resize?;
+    done?;
     Ok(serde_json::to_value(OkResult::ok()).unwrap())
 }
 
@@ -2393,6 +2935,24 @@ mod tests {
         }
     }
 
+    fn split_window() -> crate::WindowLayout {
+        serde_json::from_value(serde_json::json!({
+            "windowGroupId": "1", "revision": 2, "tabs": [{
+                "windowId": "3", "title": "t", "operatedBy": "office", "autoApprove": true,
+                "root": {
+                    "orientation": "vertical", "ratio": 0.25,
+                    "first": { "paneId": "5", "cols": 80, "rows": 6 },
+                    "second": { "paneId": "6", "cols": 80, "rows": 18 }
+                },
+                "floats": [{
+                    "paneId": "7", "cols": 20, "rows": 3,
+                    "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4, "state": "maximized"
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
     // A notification's bytes are the ones the `Value` path wrote.
     #[test]
     fn notification_bytes_match_the_value_path() {
@@ -2415,6 +2975,12 @@ mod tests {
                     coordinate_generation: 2,
                     lines: rows.clone(),
                     dropped,
+                });
+                items.push(QueuedNotification::Layout {
+                    windows: vec![split_window()],
+                    removed_window_group_ids: vec![4],
+                    dropped,
+                    moves_panes: false,
                 });
             }
             items
@@ -2449,6 +3015,23 @@ mod tests {
                         dropped,
                     },
                 }),
+                QueuedNotification::Layout {
+                    windows,
+                    removed_window_group_ids,
+                    dropped,
+                    ..
+                } => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "noa.layout",
+                    "params": LayoutParams {
+                        windows,
+                        removed_window_group_ids: removed_window_group_ids
+                            .into_iter()
+                            .map(WireId)
+                            .collect(),
+                        dropped,
+                    },
+                }),
             }
             .to_string()
         };
@@ -2465,6 +3048,8 @@ mod tests {
             granted_scopes: ScopeSet::from_strings(["read", "control", "input"]),
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
+            backend_session: None,
+            files: None,
         }
     }
 
@@ -2544,6 +3129,37 @@ mod tests {
         (client, server)
     }
 
+    #[test]
+    fn only_frames_that_left_as_a_whole_count_as_sent() {
+        const FRAME_ON_THE_LINE: usize = ATTACH_BINARY_CHUNK_BYTES + 10;
+        let (mut viewer, server) = tcp_pair();
+        let stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+        stream.never_wait_to_write().unwrap();
+        let mut ws = tungstenite::WebSocket::from_raw_socket(
+            DeadlineStream {
+                mode: StreamMode::Connected,
+                ..stream
+            },
+            tungstenite::protocol::Role::Server,
+            Some(connection_ws_config()),
+        );
+        let (_sender, receiver) = crate::attach::acknowledged_output_channel();
+        let mut outgoing = Outgoing::default();
+        outgoing.push_binary(&vec![0; 64 * 1024 * 1024]);
+        while !matches!(
+            outgoing.send(&mut ws, &receiver).unwrap(),
+            Sending::SocketIsFull
+        ) {}
+        drop(ws);
+
+        let mut arrived = Vec::new();
+        io::Read::read_to_end(&mut viewer, &mut arrived).unwrap();
+        assert_eq!(
+            outgoing.sent_bytes,
+            (arrived.len() / FRAME_ON_THE_LINE * ATTACH_BINARY_CHUNK_BYTES) as u64
+        );
+    }
+
     // ---- R-2: DeadlineStream enforces an absolute handshake deadline ----
 
     #[test]
@@ -2577,6 +3193,73 @@ mod tests {
             .unwrap();
         let bound = stream.inner.read_timeout().unwrap().unwrap();
         assert!(bound <= HANDSHAKE_IO_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_that_never_waits_to_read_gives_what_has_arrived_and_then_the_end() {
+        let (mut client, server) = tcp_pair();
+        server.set_read_timeout(None).unwrap();
+        let mut stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+        stream.leave_waiting_to(&crate::attach::output_channel().1);
+        let (read, of_read) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let nothing = io::Read::read(&mut stream, &mut [0; 8]);
+            read.send((nothing, stream)).unwrap();
+        });
+        let (nothing, mut stream) = of_read
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the read waits for bytes");
+        assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let mut next = || {
+            wait_until_something_arrived(&stream.inner);
+            io::Read::read(&mut stream, &mut [0; 8]).unwrap()
+        };
+        io::Write::write_all(&mut client, b"key").unwrap();
+        assert_eq!(next(), 3);
+        drop(client);
+        assert_eq!(next(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_waits_to_read_when_its_receiver_cannot_sleep() {
+        for channel in [output_channel, acknowledged_output_channel] {
+            let (_client, server) = tcp_pair();
+            let mut stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+            stream.mark_attach_connected().unwrap();
+            let (sender, mut receiver) = channel();
+            drop(sender);
+            receiver.lose_its_wakes();
+            stream.leave_waiting_to(&receiver);
+            assert!(matches!(stream.mode, StreamMode::Connected));
+            let waits_for = stream.inner.read_timeout().unwrap();
+            assert!(waits_for.is_some_and(|it| it >= ATTACH_READ_POLL));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_until_something_arrived(stream: &TcpStream) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !crate::rest::has_something_to_read(std::os::fd::AsRawFd::as_raw_fd(stream)) {
+            assert!(Instant::now() < deadline, "nothing arrives");
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_peer_whose_last_words_were_not_read_gets_everything_and_the_end() {
+        let (mut client, mut server) = tcp_pair();
+        io::Write::write_all(&mut client, b"unread").unwrap();
+        wait_until_something_arrived(&server);
+        io::Write::write_all(&mut server, b"the last output").unwrap();
+        disconnect(&server);
+        drop(server);
+        let mut arrived = Vec::new();
+        io::Read::read_to_end(&mut client, &mut arrived).unwrap();
+        assert_eq!(arrived, b"the last output");
     }
 
     // ---- R-4: post-handshake timeouts + exit-path cleanup guarantee ----
@@ -2617,7 +3300,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // Once hello completes the same stream reads normally.
-        stream.mark_hello_done();
+        stream.mark_hello_done(true).unwrap();
         assert_eq!(io::Read::read(&mut stream, &mut buf).unwrap(), 1);
     }
 
@@ -2765,6 +3448,438 @@ mod tests {
         }
     }
 
+    mod control_connections_at_rest {
+        use super::*;
+        use crate::client::{Client, Notification};
+
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
+            let deadline = Instant::now() + PATIENCE;
+            while !is_so() {
+                assert!(Instant::now() < deadline, "{what} never came");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn connect(port: u16) -> Client {
+            let url = format!("ws://127.0.0.1:{port}/");
+            Client::connect(&url, "token", ScopeSet::parse_list("read")).unwrap()
+        }
+
+        fn client_and_returned_reads(
+            broadcaster: &Broadcaster,
+            do_subscribers_rest: bool,
+        ) -> (Client, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let broadcaster = broadcaster.clone();
+            let (tell_reads, reads) = crossbeam_channel::bounded(1);
+            thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let stream = DeadlineStream::new_handshake(stream, PATIENCE);
+                tell_reads.send(stream.returned_reads.clone()).unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let connected_at = Instant::now();
+                ws.get_mut()
+                    .mark_connected(connected_at + PATIENCE)
+                    .unwrap();
+                let backend: Arc<dyn IpcBackend> = Arc::new(NoopBackend);
+                let (conn_id, queue) = broadcaster.register_connection();
+                let _ = run_connection_loop(
+                    &mut ws,
+                    &backend,
+                    "token",
+                    ScopeSet::parse_list("read"),
+                    &broadcaster,
+                    &broadcaster.attach_registry(),
+                    conn_id,
+                    &queue,
+                    &mut hello_session(),
+                    &Arc::default(),
+                    connected_at,
+                    PATIENCE,
+                    do_subscribers_rest,
+                );
+            });
+            (connect(port), reads.recv().unwrap())
+        }
+
+        #[test]
+        fn one_without_a_subscription_does_not_return_from_its_read() {
+            let broadcaster = Broadcaster::new();
+            let (mut resting, returned_to_resting) = client_and_returned_reads(&broadcaster, false);
+            let (mut subscribed, returned_to_subscribed) =
+                client_and_returned_reads(&broadcaster, false);
+            subscribed.subscribe(&[EventKind::Layout], None).unwrap();
+
+            for _ in 0..2 {
+                resting.list_panels().unwrap();
+                let resting_before = returned_to_resting.load(Ordering::SeqCst);
+                let subscribed_before = returned_to_subscribed.load(Ordering::SeqCst);
+                wait_until("the poll of a subscribed connection", || {
+                    returned_to_subscribed.load(Ordering::SeqCst) >= subscribed_before + 5
+                });
+                assert_eq!(returned_to_resting.load(Ordering::SeqCst), resting_before);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_notification_wakes_one_with_a_subscription_that_rests() {
+            const READS_OF_A_TURN: usize = 1;
+            let broadcaster = Broadcaster::new();
+            let (mut resting, returned_to_resting) = client_and_returned_reads(&broadcaster, true);
+            let (mut polling, returned_to_polling) = client_and_returned_reads(&broadcaster, false);
+            resting.subscribe(&[EventKind::Layout], None).unwrap();
+            polling.subscribe(&[EventKind::Output], None).unwrap();
+
+            for closed in 1..=3 {
+                let resting_before = returned_to_resting.load(Ordering::SeqCst);
+                let polling_before = returned_to_polling.load(Ordering::SeqCst);
+                wait_until("the poll of the other connection", || {
+                    returned_to_polling.load(Ordering::SeqCst) >= polling_before + 5
+                });
+                let turned = returned_to_resting.load(Ordering::SeqCst) - resting_before;
+                assert!(turned <= READS_OF_A_TURN, "{turned} reads at rest");
+
+                broadcaster.broadcast_layout(Vec::new(), vec![closed]);
+                let told = resting.next_notification(PATIENCE).unwrap();
+                assert!(
+                    matches!(
+                        &told,
+                        Some(Notification::Layout { removed_window_group_ids, .. })
+                            if *removed_window_group_ids == [closed]
+                    ),
+                    "{told:?}"
+                );
+                resting.list_panels().unwrap();
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn only_one_with_a_subscription_to_the_server_of_one_client_has_a_wake_pair() {
+            let local = server();
+            let of_one_client = server_of_one_client();
+            let connect_to = |server: &ServerHandle| [(); 3].map(|()| connect(server.port()));
+            let mut at_local = connect_to(&local);
+            let mut at_one_client = connect_to(&of_one_client);
+            for clients in [&mut at_local, &mut at_one_client] {
+                clients[0].subscribe(&[EventKind::Layout], None).unwrap();
+                for client in clients {
+                    client.list_panels().unwrap();
+                }
+            }
+            assert_eq!(local.broadcaster().wake_pairs(), 0);
+            assert_eq!(of_one_client.broadcaster().wake_pairs(), 1);
+        }
+
+        fn config() -> ServerConfig {
+            ServerConfig {
+                port: 0,
+                bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+                token: "token".to_string(),
+                allowed_scopes: ScopeSet::parse_list("read"),
+                hello_deadline: PATIENCE,
+                handshake_timeout: PATIENCE,
+                max_connections: 32,
+            }
+        }
+
+        fn server() -> ServerHandle {
+            Server::start(config(), Arc::new(NoopBackend), Broadcaster::new()).unwrap()
+        }
+
+        fn server_of_one_client() -> ServerHandle {
+            let (backend, broadcaster) = (Arc::new(NoopBackend), Broadcaster::new());
+            Server::start_for_client("office".into(), config(), backend, broadcaster).unwrap()
+        }
+
+        fn twenty_clients_half_of_them_subscribed(server: &ServerHandle) -> Vec<Client> {
+            let client = |number: usize| {
+                let mut client = connect(server.port());
+                if number.is_multiple_of(2) {
+                    client.subscribe(&[EventKind::Layout], None).unwrap();
+                }
+                client
+            };
+            (0..20).map(client).collect()
+        }
+
+        #[test]
+        fn twenty_of_them_end_before_the_grace_of_a_shutdown_begins() {
+            for server in [server(), server_of_one_client()] {
+                let _clients = twenty_clients_half_of_them_subscribed(&server);
+                assert_eq!(server.control_connection_count(), 20);
+
+                server.end_control_connections();
+                wait_until("the end of every connection thread", || {
+                    server.active_connection_count() == 0
+                });
+                assert_eq!(server.control_connection_count(), 0);
+                assert!(!server.accept_thread.as_ref().unwrap().is_finished());
+            }
+        }
+
+        #[test]
+        fn twenty_of_them_end_with_the_server() {
+            for server in [server(), server_of_one_client()] {
+                let _clients = twenty_clients_half_of_them_subscribed(&server);
+                let connections = server.connection_count.clone();
+                assert_eq!(connections.load(Ordering::SeqCst), 20);
+
+                drop(server);
+                wait_until("the end of every connection thread", || {
+                    connections.load(Ordering::SeqCst) == 0
+                });
+            }
+        }
+
+        #[test]
+        fn one_that_announces_too_much_is_let_go_although_its_client_stays() {
+            let server = server();
+            let url = format!("ws://127.0.0.1:{}/", server.port());
+            let (mut client, _) = tungstenite::connect(url).unwrap();
+            let hello = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "noa.hello",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "token": "token", "scopes": []},
+            });
+            client.send(Message::Text(hello.to_string())).unwrap();
+            assert!(
+                client
+                    .read()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("result")
+            );
+            assert_eq!(server.active_connection_count(), 1);
+
+            let mut header = vec![0x81, 0xff];
+            header.extend((MAX_WS_FRAME_SIZE as u64 + 1).to_be_bytes());
+            header.extend([0; 4]);
+            io::Write::write_all(client.get_mut(), &header).unwrap();
+            wait_until("the end of the connection", || {
+                server.active_connection_count() == 0
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    mod raw_channels_at_rest {
+        use super::*;
+        use crate::client::{AttachClient, Client, ClientError};
+
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        #[derive(Default)]
+        struct EchoBackend {
+            outputs: Mutex<HashMap<PaneRef, crate::AttachOutputSender>>,
+        }
+
+        impl IpcBackend for EchoBackend {
+            fn capabilities(&self) -> Vec<&'static str> {
+                vec![CAPABILITY_ATTACH_ACKNOWLEDGE]
+            }
+            fn list_panels(&self) -> Arc<Vec<Panel>> {
+                NoopBackend.list_panels()
+            }
+            fn get_text(
+                &self,
+                pane: PaneRef,
+                source: crate::protocol::TextSource,
+                max_bytes: usize,
+            ) -> Result<crate::backend::TextResult, IpcError> {
+                NoopBackend.get_text(pane, source, max_bytes)
+            }
+            fn get_grid(
+                &self,
+                pane: PaneRef,
+                start_row: u64,
+                row_count: u64,
+            ) -> Result<crate::backend::GridResult, IpcError> {
+                NoopBackend.get_grid(pane, start_row, row_count)
+            }
+            fn send_text(
+                &self,
+                pane: PaneRef,
+                text: &str,
+                paste: bool,
+                require_paste_mode: bool,
+                refuse_shell: bool,
+            ) -> Result<(), IpcError> {
+                NoopBackend.send_text(pane, text, paste, require_paste_mode, refuse_shell)
+            }
+            fn focus_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
+                NoopBackend.focus_pane(pane)
+            }
+            fn new_tab(
+                &self,
+                window: Option<crate::backend::WindowRef>,
+            ) -> Result<PaneRef, IpcError> {
+                NoopBackend.new_tab(window)
+            }
+            fn split(
+                &self,
+                pane: PaneRef,
+                direction: crate::protocol::SplitDirection,
+            ) -> Result<PaneRef, IpcError> {
+                NoopBackend.split(pane, direction)
+            }
+            fn close_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
+                NoopBackend.close_pane(pane)
+            }
+            fn validate_attach(&self, _pane: PaneRef) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn open_attach(
+                &self,
+                pane: PaneRef,
+                _generation: u64,
+                output: crate::AttachOutputSender,
+            ) -> Result<AttachSeed, IpcError> {
+                self.outputs.lock().unwrap().insert(pane, output);
+                Ok(Vec::new().into())
+            }
+            fn write_attach(
+                &self,
+                pane: PaneRef,
+                _generation: u64,
+                bytes: &[u8],
+            ) -> Result<(), IpcError> {
+                let output = self.outputs.lock().unwrap()[&pane].clone();
+                output
+                    .send(bytes.to_vec())
+                    .map_err(|_| IpcError::PaneClosed)
+            }
+        }
+
+        struct Host {
+            registry: AttachRegistry,
+            server: ServerHandle,
+        }
+
+        impl Host {
+            fn start() -> Self {
+                let broadcaster = Broadcaster::new();
+                let config = ServerConfig {
+                    port: 0,
+                    bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+                    token: "token".to_string(),
+                    allowed_scopes: ScopeSet::parse_list("read,attach"),
+                    hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
+                    handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                    max_connections: 64,
+                };
+                let backend = Arc::new(EchoBackend::default());
+                Self {
+                    registry: broadcaster.attach_registry(),
+                    server: Server::start(config, backend, broadcaster).unwrap(),
+                }
+            }
+
+            fn client(&self) -> Client {
+                let url = format!("ws://127.0.0.1:{}/", self.server.port());
+                Client::connect(&url, "token", ScopeSet::parse_list("read,attach")).unwrap()
+            }
+
+            fn attach(&self, pane: PaneRef) -> (Client, AttachClient) {
+                let mut client = self.client();
+                let raw = if acknowledges(pane) {
+                    let reservation = client
+                        .reserve_attach_acknowledged_if_supported(pane, false)
+                        .unwrap();
+                    assert!(reservation.acknowledge);
+                    client.open_reserved_attach(pane, &reservation).unwrap()
+                } else {
+                    client.attach(pane).unwrap()
+                };
+                self.wait_until_asleep(pane);
+                (client, raw)
+            }
+
+            fn wait_until_asleep(&self, pane: PaneRef) {
+                let deadline = Instant::now() + PATIENCE;
+                while !self.registry.is_asleep(pane) {
+                    assert!(Instant::now() < deadline, "pane {pane} never came to rest");
+                    thread::yield_now();
+                }
+            }
+        }
+
+        fn acknowledges(pane: PaneRef) -> bool {
+            pane.is_multiple_of(2)
+        }
+
+        fn next(raw: &mut AttachClient) -> Result<Vec<u8>, ClientError> {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                if let Some(bytes) = raw.poll_raw()? {
+                    return Ok(bytes);
+                }
+                assert!(Instant::now() < deadline, "nothing came");
+            }
+        }
+
+        #[test]
+        fn twenty_of_them_turn_fewer_than_five_times_a_second_each() {
+            let host = Host::start();
+            let panes = 1..=20;
+            let _attached: Vec<_> = panes.clone().map(|pane| host.attach(pane)).collect();
+            let turns = || {
+                panes
+                    .clone()
+                    .map(|pane| host.registry.activity_checks(pane))
+            };
+
+            let (began, before) = (Instant::now(), turns().collect::<Vec<_>>());
+            thread::sleep(Duration::from_secs(1));
+            let after = turns().collect::<Vec<_>>();
+            let seconds = began.elapsed().as_secs_f64();
+            for (before, after) in before.into_iter().zip(after) {
+                assert!(before > 0);
+                let rate = f64::from(after - before) / seconds;
+                assert!(rate < 5.0, "{rate} turns a second");
+            }
+        }
+
+        #[test]
+        fn input_wakes_one_and_its_output_comes_back() {
+            let host = Host::start();
+            for pane in [1, 2] {
+                let (_client, mut raw) = host.attach(pane);
+                for key in [b"a", b"b"] {
+                    raw.send_raw(key).unwrap();
+                    assert_eq!(next(&mut raw).unwrap(), key);
+                    host.wait_until_asleep(pane);
+                }
+            }
+        }
+
+        #[test]
+        fn a_takeover_a_detach_and_a_shutdown_end_one() {
+            for pane in [1, 2] {
+                let host = Host::start();
+                let (_former, mut raw) = host.attach(pane);
+                let mut owner = host.client();
+                let reservation = owner.reserve_attach_takeover(pane).unwrap();
+                assert!(matches!(next(&mut raw), Err(ClientError::AttachTakenOver)));
+
+                let mut raw = owner.open_reserved_attach(pane, &reservation).unwrap();
+                host.wait_until_asleep(pane);
+                owner.detach(pane).unwrap();
+                assert!(next(&mut raw).is_err());
+
+                let (_client, mut raw) = host.attach(pane);
+                drop(host.server);
+                assert!(next(&mut raw).is_err());
+            }
+        }
+    }
+
     /// The wake-failure path (`stop_accept_thread` with an unreachable wake
     /// address, standing in for an exhausted fd table or filtered loopback)
     /// must still unblock the parked `accept()` — by force-closing the
@@ -2780,6 +3895,7 @@ mod tests {
                 allowed_scopes: ScopeSet::empty(),
                 hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
             },
             Arc::new(NoopBackend),
             Broadcaster::new(),
@@ -2815,6 +3931,7 @@ mod tests {
                 allowed_scopes: ScopeSet::empty(),
                 hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
             },
             Arc::new(NoopBackend),
             Broadcaster::new(),
@@ -2844,6 +3961,8 @@ mod tests {
             granted_scopes: ScopeSet::empty(),
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
+            backend_session: None,
+            files: None,
         }
     }
 

@@ -25,6 +25,34 @@ impl SharedParser {
             .expect("shared VT parser mutex poisoned")
             .pending_bytes()
     }
+
+    pub fn strings_no_repaint_restores(&self) -> u64 {
+        self.0
+            .lock()
+            .expect("shared VT parser mutex poisoned")
+            .strings_no_repaint_restores()
+    }
+
+    pub fn is_inside_a_string_no_repaint_restores(&self) -> bool {
+        self.0
+            .lock()
+            .expect("shared VT parser mutex poisoned")
+            .is_inside_a_string_no_repaint_restores()
+    }
+
+    pub fn may_be_inside_a_string_no_repaint_restores(&self) -> bool {
+        self.0
+            .lock()
+            .expect("shared VT parser mutex poisoned")
+            .may_be_inside_a_string_no_repaint_restores()
+    }
+
+    pub fn may_be_inside_the_st_of_a_string_no_repaint_restores(&self) -> bool {
+        self.0
+            .lock()
+            .expect("shared VT parser mutex poisoned")
+            .may_be_inside_the_st_of_a_string_no_repaint_restores()
+    }
 }
 
 enum ParserStorage {
@@ -727,6 +755,7 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             (0, 5) => h.device_status_report(DsrKind::Status),
             (0, 6) => h.device_status_report(DsrKind::CursorPosition),
             (b'?', 6) => h.device_status_report(DsrKind::ExtendedCursorPosition),
+            (b'?', 996) => h.device_status_report(DsrKind::ColorScheme),
             (b'?', 998) => h.device_status_report(DsrKind::Visibility),
             _ => {}
         },

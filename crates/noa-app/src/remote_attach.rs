@@ -7,6 +7,8 @@
 //! replayed into a later attach generation.
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::RawFd;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -14,13 +16,31 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
 use noa_grid::Terminal;
-use parking_lot::Mutex;
-use winit::event_loop::EventLoopProxy;
+use noa_ipc::{AttachOutput, HistoryAnswer, HistoryPosition, Waker, Wakes, wake_pair};
+use noa_remote::device::DeviceName;
+use parking_lot::{Mutex, MutexGuard};
 use winit::window::WindowId;
 
-use crate::UserEvent;
+use crate::events::{EventPort, UserEvent};
 use crate::session_store::{SessionCardId, SessionDelta, SessionWindowId};
 use crate::split_tree::PaneId;
+
+mod device;
+#[cfg(test)]
+pub(crate) mod device_tests;
+#[cfg(test)]
+mod flood_tests;
+mod mirrored;
+mod styled_history;
+
+use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
+pub(crate) use device::{
+    DeviceLink, DeviceLinks, LinkAccess, LinkWake, ListedPane, RemotePlace, RemoteTarget,
+};
+pub use mirrored::PanesHere;
+use mirrored::{AsMirrored, ReserveFailure};
+pub(crate) use mirrored::{Holder, MirroredPane};
+use styled_history::{AfterCalm, Fate, Fetched, RepaintForHistory, SeedPositions, StyledHistory};
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -28,10 +48,11 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 const WAKE_CHANNEL_CAPACITY: usize = 1;
 const COMPLETION_CHANNEL_CAPACITY: usize = 2;
-/// Bounds the connection manager's idle raw read so queued input is serviced
-/// at the same cadence as the server-side attach reader.
 const REMOTE_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(1);
+const LOOK_WHETHER_THE_READER_IS_BACK_EVERY: Duration = Duration::from_millis(16);
+const CLOSE_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 const SCROLLBACK_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CALM_BEFORE_HISTORY: Duration = Duration::from_millis(500);
 const DISCONNECTED_GENERATION: u64 = 0;
 const MAX_COMMANDS_PER_POLL: usize = 64;
 /// How long an attach may go without any raw output before the heartbeat
@@ -55,12 +76,30 @@ const REMOTE_INPUT_PENDING_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// overhead is bounded along with payload bytes, mirroring
 /// `io_thread::input_queue`'s `PTY_INPUT_PENDING_MIN_CHARGE`.
 const REMOTE_INPUT_PENDING_MIN_CHARGE: usize = 1024;
+const ANSWER_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP / 8;
+const ANSWERS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY / 4;
+const WAITING_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP - ANSWER_BYTES_ON_THE_WAY;
+const WAITING_INPUTS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY - ANSWERS_ON_THE_WAY;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemotePaneIdentity {
     pub(crate) endpoint: String,
     pub(crate) pane_id: u64,
     pub(crate) cached_title: Option<String>,
+    pub(crate) server_instance: Option<String>,
+}
+
+impl RemotePaneIdentity {
+    pub(crate) fn is_device(&self) -> bool {
+        self.device().is_some()
+    }
+
+    pub(crate) fn device(&self) -> Option<DeviceName> {
+        match RemotePlace::parse(&self.endpoint) {
+            Ok(RemotePlace::Device(name)) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +204,7 @@ pub(crate) enum RemoteAttachState {
         delay: Duration,
     },
     Detached,
+    Held(Holder),
 }
 
 impl RemoteAttachState {
@@ -195,6 +235,17 @@ impl RemoteAttachState {
         };
     }
 
+    fn device_retry_failed(&mut self) {
+        let Self::Reconnecting { attempt, .. } = *self else {
+            return;
+        };
+        let next_attempt = attempt.saturating_add(1);
+        *self = Self::Reconnecting {
+            attempt: next_attempt,
+            delay: reconnect_delay(next_attempt),
+        };
+    }
+
     pub(crate) fn retry_succeeded(&mut self) {
         *self = Self::Connected;
     }
@@ -215,16 +266,66 @@ impl RemoteAttachState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ShownState {
+    pub(crate) state: RemoteAttachState,
+    pub(crate) attempt: u64,
+}
+
+impl ShownState {
+    pub(crate) fn new(state: &RemoteAttachState, attempts_past_largest: u64) -> Self {
+        let mut shown = Self::from(state);
+        if shown.attempt == u64::from(u8::MAX) {
+            shown.attempt += attempts_past_largest;
+        }
+        shown
+    }
+}
+
+impl From<&RemoteAttachState> for ShownState {
+    fn from(state: &RemoteAttachState) -> Self {
+        let attempt = match state {
+            RemoteAttachState::Reconnecting { attempt, .. } => u64::from(*attempt),
+            RemoteAttachState::Connected
+            | RemoteAttachState::Detached
+            | RemoteAttachState::Held(_) => 0,
+        };
+        Self {
+            state: state.clone(),
+            attempt,
+        }
+    }
+}
+
 pub(crate) fn tab_title(
     identity: &RemotePaneIdentity,
-    state: &RemoteAttachState,
+    shown: impl Into<ShownState>,
     live_title: &str,
 ) -> String {
-    let fallback = identity
+    let shown = shown.into();
+    let state = &shown.state;
+    let cached_title = identity
         .cached_title
         .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or(&identity.endpoint);
+        .filter(|title| !title.trim().is_empty());
+    if let Some(device) = identity.device() {
+        let live_title = Some(live_title)
+            .filter(|title| !title.trim().is_empty())
+            .filter(|_| matches!(state, RemoteAttachState::Connected));
+        let base = match live_title.or(cached_title) {
+            Some(title) => format!("{title} · {device}"),
+            None => identity.endpoint.clone(),
+        };
+        return match state {
+            RemoteAttachState::Connected => base,
+            RemoteAttachState::Reconnecting { .. } => {
+                format!("{base} · Reconnecting {}", shown.attempt)
+            }
+            RemoteAttachState::Detached => format!("{base} · Detached"),
+            RemoteAttachState::Held(holder) => format!("{base} · Held by {holder}"),
+        };
+    }
+    let fallback = cached_title.unwrap_or(&identity.endpoint);
     let base = if matches!(state, RemoteAttachState::Connected) {
         Some(live_title)
             .filter(|title| !title.trim().is_empty())
@@ -238,10 +339,11 @@ pub(crate) fn tab_title(
             format!("{base} · Reconnecting {attempt}/{MAX_RECONNECT_ATTEMPTS}")
         }
         RemoteAttachState::Detached => format!("{base} · Detached"),
+        RemoteAttachState::Held(holder) => format!("{base} · Held by {holder}"),
     }
 }
 
-fn reconnect_delay(attempt: u8) -> Duration {
+pub(crate) fn reconnect_delay(attempt: u8) -> Duration {
     debug_assert!(attempt >= 1);
     let exponent = u32::from(attempt.saturating_sub(1));
     INITIAL_RECONNECT_DELAY
@@ -309,10 +411,18 @@ impl Clock for SystemClock {
 trait ConnectionNotifier: Send + Sync + 'static {
     fn redraw(&self);
 
+    fn attempts_past_largest(&self, _count: u64) {}
+
+    fn listed_server_is_gone(&self) {}
+
     fn publish_overview(&self, _terminal: &Terminal) {}
 
     fn flush_overview_if_due(&self, _terminal: &Arc<Mutex<Terminal>>) -> bool {
         false
+    }
+
+    fn overview_due_at(&self) -> Option<Instant> {
+        None
     }
 
     /// A `BEL` (`0x07`) was drained from the attached pane's raw output.
@@ -334,6 +444,64 @@ trait ConnectionNotifier: Send + Sync + 'static {
 
     /// The attached pane's `OSC 22` pointer shape changed.
     fn mouse_shape_changed(&self) {}
+
+    fn asks(&self, _asks: RemoteAsks) {}
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteAsks {
+    clipboard_writes: Vec<String>,
+    clipboard_reads: Vec<String>,
+    kitty_clipboard: Vec<noa_grid::kitty_clipboard::KittyClipboardRequest>,
+    notifications: Vec<noa_grid::Notification>,
+}
+
+impl RemoteAsks {
+    fn take_from(terminal: &mut Terminal) -> Self {
+        Self {
+            clipboard_writes: terminal.take_pending_clipboard_writes(),
+            clipboard_reads: terminal.take_pending_clipboard_reads(),
+            kitty_clipboard: terminal.take_pending_kitty_clipboard(),
+            notifications: terminal.take_pending_notifications(),
+        }
+    }
+
+    fn into_events(self, window_id: WindowId, pane_id: PaneId) -> impl Iterator<Item = UserEvent> {
+        let writes = self
+            .clipboard_writes
+            .into_iter()
+            .map(move |text| UserEvent::ClipboardWrite {
+                window_id,
+                pane_id,
+                text,
+            });
+        let reads = self
+            .clipboard_reads
+            .into_iter()
+            .map(move |target| UserEvent::ClipboardRead {
+                window_id,
+                pane_id,
+                target,
+            });
+        let kitty =
+            self.kitty_clipboard
+                .into_iter()
+                .map(move |request| UserEvent::KittyClipboard {
+                    window_id,
+                    pane_id,
+                    request,
+                });
+        let notices = self
+            .notifications
+            .into_iter()
+            .map(move |notification| UserEvent::Notify {
+                window_id,
+                pane_id,
+                title: notification.title,
+                body: notification.body,
+            });
+        writes.chain(reads).chain(kitty).chain(notices)
+    }
 }
 
 #[derive(Default)]
@@ -366,6 +534,10 @@ impl RemoteOverviewPublisher {
         timing.pending_at = pending_at;
     }
 
+    fn due_at(&self) -> Option<Instant> {
+        self.timing.lock().pending_at
+    }
+
     fn flush_if_due(&self, terminal: &Arc<Mutex<Terminal>>) -> bool {
         let now = Instant::now();
         {
@@ -393,14 +565,26 @@ impl RemoteOverviewPublisher {
 }
 
 #[derive(Clone)]
-struct WinitConnectionNotifier {
-    proxy: EventLoopProxy<UserEvent>,
+struct WinitConnectionNotifier<P> {
+    proxy: P,
     window_id: WindowId,
     pane_id: PaneId,
     overview: RemoteOverviewPublisher,
+    attempts_past_largest: Arc<AtomicU64>,
 }
 
-impl ConnectionNotifier for WinitConnectionNotifier {
+impl<P: EventPort> ConnectionNotifier for WinitConnectionNotifier<P> {
+    fn attempts_past_largest(&self, count: u64) {
+        self.attempts_past_largest.store(count, Ordering::Release);
+    }
+
+    fn listed_server_is_gone(&self) {
+        let _ = self.proxy.send_event(UserEvent::RemoteListIsOld {
+            window_id: self.window_id,
+            pane_id: self.pane_id,
+        });
+    }
+
     fn redraw(&self) {
         let _ = self
             .proxy
@@ -415,10 +599,20 @@ impl ConnectionNotifier for WinitConnectionNotifier {
         self.overview.flush_if_due(terminal)
     }
 
+    fn overview_due_at(&self) -> Option<Instant> {
+        self.overview.due_at()
+    }
+
     fn mouse_shape_changed(&self) {
         let _ = self
             .proxy
             .send_event(UserEvent::MouseShapeChanged(self.window_id, self.pane_id));
+    }
+
+    fn asks(&self, asks: RemoteAsks) {
+        for event in asks.into_events(self.window_id, self.pane_id) {
+            let _ = self.proxy.send_event(event);
+        }
     }
 
     fn bell(&self) {
@@ -461,6 +655,27 @@ impl ConnectionNotifier for WinitConnectionNotifier {
 
 struct TransportFailure;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachFailure {
+    Transport,
+    TakenOver,
+}
+
+impl From<TransportFailure> for AttachFailure {
+    fn from(_: TransportFailure) -> Self {
+        Self::Transport
+    }
+}
+
+impl From<noa_ipc::ClientError> for AttachFailure {
+    fn from(error: noa_ipc::ClientError) -> Self {
+        match error {
+            noa_ipc::ClientError::AttachTakenOver => Self::TakenOver,
+            _ => Self::Transport,
+        }
+    }
+}
+
 enum ScrollbackFetchFailure {
     Transient,
     ReadScopeDenied,
@@ -470,6 +685,7 @@ struct EstablishedConnection<C: ControlTransport> {
     control: C,
     attach: C::Attach,
     size: GridSize,
+    seed_positions: Option<SeedPositions>,
 }
 
 /// Lazy scrollback fetched over a separate read-only control connection.
@@ -496,6 +712,15 @@ trait ConnectionFactory: Clone + Send + 'static {
         token: &str,
         requested_scopes: noa_ipc::ScopeSet,
     ) -> Result<Self::Control, TransportFailure>;
+
+    fn connect_unix(
+        &mut self,
+        _socket: &Path,
+        _token: &str,
+        _requested_scopes: noa_ipc::ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        Err(TransportFailure)
+    }
 }
 
 trait ControlTransport {
@@ -508,27 +733,95 @@ trait ControlTransport {
     /// the server, so they only mean the same pane within one instance.
     fn server_instance_id(&self) -> String;
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure>;
+    fn reserve(
+        &mut self,
+        pane_id: u64,
+        _takes_over: bool,
+    ) -> Result<Self::Reservation, ReserveFailure> {
+        self.reserve_attach(pane_id).map_err(ReserveFailure::from)
+    }
+    fn reserve_with_history(
+        &mut self,
+        pane_id: u64,
+        takes_over: bool,
+    ) -> Result<Self::Reservation, ReserveFailure> {
+        self.reserve(pane_id, takes_over)
+    }
     fn open_reserved_attach(
         &mut self,
         pane_id: u64,
         reservation: &Self::Reservation,
-    ) -> Result<Self::Attach, TransportFailure>;
+    ) -> Result<Self::Attach, AttachFailure>;
     fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure>;
-    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure>;
+    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure>;
+    fn size_after_resize(&self, sent: GridSize) -> GridSize {
+        sent
+    }
+    fn takes_a_new_size(&self) -> bool {
+        false
+    }
+    fn take_asks(
+        &mut self,
+        _pane_id: u64,
+        _colors: &noa_ipc::PaneColors,
+    ) -> Result<bool, AttachFailure> {
+        Ok(false)
+    }
+    fn tell_colors(&mut self, _pane_id: u64) -> Result<(), AttachFailure> {
+        Ok(())
+    }
+    fn is_mirrored(&self) -> bool {
+        false
+    }
+    fn serves_asks(&self) -> bool {
+        false
+    }
     fn get_scrollback(
         &mut self,
         pane_id: u64,
     ) -> Result<RemoteScrollbackSnapshot, TransportFailure>;
+    fn get_history(
+        &mut self,
+        _pane_id: u64,
+        _before: HistoryPosition,
+    ) -> Result<HistoryAnswer, TransportFailure> {
+        Err(TransportFailure)
+    }
 }
 
 trait AttachTransport {
     fn take_seed(&mut self) -> Vec<u8>;
+    fn seed_history(&self) -> Option<HistoryPosition> {
+        None
+    }
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure>;
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure>;
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure>;
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        Ok(self.poll_raw()?.map(AttachOutput::Live))
+    }
+    fn applied(&mut self, _bytes: usize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn bytes_until_acknowledgement(&self) -> usize {
+        usize::MAX
+    }
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn ask_for_a_repaint(&mut self, _unapplied_bytes: usize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn received_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        self.poll_output()
+    }
+    fn socket_at_rest(&self) -> Option<RawFd> {
+        None
+    }
+    fn rest(&self, _until: Option<Instant>) {}
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
-    /// liveness. Only `run_connected`'s heartbeat calls this.
+    /// liveness. Only `run_connected` calls this.
     fn send_ping(&mut self) -> Result<(), TransportFailure>;
     /// Drains whether a `Pong` arrived since the last call. One-shot, mirrors
     /// [`noa_ipc::AttachClient::take_pong`].
@@ -549,6 +842,15 @@ impl ConnectionFactory for IpcConnectionFactory {
     ) -> Result<Self::Control, TransportFailure> {
         noa_ipc::Client::connect(control_url, token, requested_scopes).map_err(|_| TransportFailure)
     }
+
+    fn connect_unix(
+        &mut self,
+        socket: &Path,
+        token: &str,
+        requested_scopes: noa_ipc::ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        noa_ipc::Client::connect_unix(socket, token, requested_scopes).map_err(|_| TransportFailure)
+    }
 }
 
 impl ControlTransport for noa_ipc::Client {
@@ -564,25 +866,56 @@ impl ControlTransport for noa_ipc::Client {
     }
 
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure> {
-        noa_ipc::Client::reserve_attach(self, pane_id).map_err(|_| TransportFailure)
+        self.reserve_attach_acknowledged_if_supported(pane_id, false)
+            .map_err(|_| TransportFailure)
+    }
+
+    fn reserve(
+        &mut self,
+        pane_id: u64,
+        takes_over: bool,
+    ) -> Result<Self::Reservation, ReserveFailure> {
+        self.reserve_attach_acknowledged_if_supported(pane_id, takes_over)
+            .map_err(ReserveFailure::from)
+    }
+
+    fn reserve_with_history(
+        &mut self,
+        pane_id: u64,
+        takes_over: bool,
+    ) -> Result<Self::Reservation, ReserveFailure> {
+        self.reserve_attach_with_history_if_supported(pane_id, takes_over)
+            .map_err(ReserveFailure::from)
     }
 
     fn open_reserved_attach(
         &mut self,
         pane_id: u64,
         reservation: &Self::Reservation,
-    ) -> Result<Self::Attach, TransportFailure> {
+    ) -> Result<Self::Attach, AttachFailure> {
         noa_ipc::Client::open_reserved_attach(self, pane_id, reservation)
-            .map_err(|_| TransportFailure)
+            .map_err(AttachFailure::from)
     }
 
     fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure> {
         noa_ipc::Client::detach(self, pane_id).map_err(|_| TransportFailure)
     }
 
-    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure> {
+    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
         noa_ipc::Client::resize_pane(self, pane_id, size.cols, size.rows)
-            .map_err(|_| TransportFailure)
+            .map_err(AttachFailure::from)
+    }
+
+    fn take_asks(
+        &mut self,
+        pane_id: u64,
+        colors: &noa_ipc::PaneColors,
+    ) -> Result<bool, AttachFailure> {
+        if !self.has_capability(noa_ipc::CAPABILITY_PANE_ASKS_V1) {
+            return Ok(false);
+        }
+        noa_ipc::Client::take_asks(self, pane_id, colors)?;
+        Ok(true)
     }
 
     fn get_scrollback(
@@ -597,6 +930,14 @@ impl ControlTransport for noa_ipc::Client {
             truncated: result.truncated,
         })
     }
+
+    fn get_history(
+        &mut self,
+        pane_id: u64,
+        before: HistoryPosition,
+    ) -> Result<HistoryAnswer, TransportFailure> {
+        noa_ipc::Client::get_history(self, pane_id, before).map_err(|_| TransportFailure)
+    }
 }
 
 impl AttachTransport for noa_ipc::AttachClient {
@@ -604,12 +945,45 @@ impl AttachTransport for noa_ipc::AttachClient {
         noa_ipc::AttachClient::take_seed(self)
     }
 
+    fn seed_history(&self) -> Option<HistoryPosition> {
+        noa_ipc::AttachClient::seed_history(self)
+    }
+
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure> {
         noa_ipc::AttachClient::send_raw(self, bytes).map_err(|_| TransportFailure)
     }
 
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
-        noa_ipc::AttachClient::poll_raw(self).map_err(|_| TransportFailure)
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
+        noa_ipc::AttachClient::poll_raw(self).map_err(AttachFailure::from)
+    }
+
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        noa_ipc::AttachClient::poll_output(self).map_err(AttachFailure::from)
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::applied(self, bytes).map_err(|_| TransportFailure)
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::acknowledge(self).map_err(|_| TransportFailure)
+    }
+
+    fn bytes_until_acknowledgement(&self) -> usize {
+        noa_ipc::AttachClient::bytes_until_acknowledgement(self)
+    }
+
+    fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::ask_for_a_repaint(self, unapplied_bytes)
+            .map_err(|_| TransportFailure)
+    }
+
+    fn received_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        noa_ipc::AttachClient::received_output(self).map_err(AttachFailure::from)
+    }
+
+    fn socket_at_rest(&self) -> Option<RawFd> {
+        noa_ipc::AttachClient::socket_at_rest(self)
     }
 
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
@@ -639,6 +1013,7 @@ struct BudgetedInput {
     bytes: Vec<u8>,
     pending_bytes: Arc<AtomicUsize>,
     charge: usize,
+    held_until_read: Option<Box<dyn Send>>,
 }
 
 impl BudgetedInput {
@@ -668,6 +1043,7 @@ impl BudgetedInput {
             bytes,
             pending_bytes,
             charge,
+            held_until_read: None,
         })
     }
 }
@@ -695,6 +1071,7 @@ enum RemoteCommand {
         size: GridSize,
     },
     ManualRetry,
+    TakeOver,
     Shutdown,
 }
 
@@ -702,11 +1079,12 @@ enum RemoteCommand {
 /// while disconnected; resize always updates the latest desired geometry and
 /// is tagged when a live generation exists, so stale queued work can never
 /// reach a later socket.
-pub(crate) struct RemoteConnectionHandle {
+pub(crate) struct RemoteConnectionHandle<T = RemoteTarget> {
     command_tx: Sender<RemoteCommand>,
+    sleeper: Arc<Waker>,
     wake_tx: Sender<()>,
     scrollback_wake_tx: Sender<()>,
-    credentials: Arc<Mutex<RemoteConnectionCredentials>>,
+    credentials: Arc<Mutex<T>>,
     desired_size: Arc<Mutex<GridSize>>,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
@@ -718,14 +1096,66 @@ pub(crate) struct RemoteConnectionHandle {
     )]
     scrollback: Arc<Mutex<Option<CachedRemoteScrollback>>>,
     pending_input_bytes: Arc<AtomicUsize>,
+    attached_instance: Arc<Mutex<String>>,
     done_rx: Receiver<()>,
     joins: Vec<std::thread::JoinHandle<()>>,
 }
 
-impl RemoteConnectionHandle {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Offered {
+    Taken,
+    NoRoom,
+    Ended,
+}
+
+pub(crate) struct AnswerSender {
+    command_tx: Sender<RemoteCommand>,
+    sleeper: Arc<Waker>,
+    desired_size: Arc<Mutex<GridSize>>,
+    generation: Arc<AtomicU64>,
+    attached_as: u64,
+    pending_input_bytes: Arc<AtomicUsize>,
+}
+
+impl AnswerSender {
+    pub(crate) fn offer(&self, answer: &[u8]) -> Offered {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == DISCONNECTED_GENERATION || generation != self.attached_as {
+            return Offered::Ended;
+        }
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        if pending + answer.len() > ANSWER_BYTES_ON_THE_WAY
+            || self.command_tx.len() >= ANSWERS_ON_THE_WAY
+        {
+            return Offered::NoRoom;
+        }
+        let pending = Arc::clone(&self.pending_input_bytes);
+        let Ok(bytes) = BudgetedInput::reserve(answer.to_vec(), pending) else {
+            return Offered::NoRoom;
+        };
+        match self.command_tx.try_send(RemoteCommand::Input {
+            generation,
+            size: *self.desired_size.lock(),
+            bytes,
+        }) {
+            Ok(()) => {
+                self.sleeper.wake();
+                Offered::Taken
+            }
+            Err(TrySendError::Full(_)) => Offered::NoRoom,
+            Err(TrySendError::Disconnected(_)) => Offered::Ended,
+        }
+    }
+}
+
+impl<T> RemoteConnectionHandle<T> {
     const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub(crate) fn send_input(&self, bytes: Vec<u8>) -> bool {
+        self.send_input_holding(bytes, None)
+    }
+
+    pub(crate) fn send_input_holding(&self, bytes: Vec<u8>, held: Option<Box<dyn Send>>) -> bool {
         if bytes.is_empty() {
             return true;
         }
@@ -736,40 +1166,78 @@ impl RemoteConnectionHandle {
         {
             return false;
         }
-        let Ok(bytes) = BudgetedInput::reserve(bytes, Arc::clone(&self.pending_input_bytes)) else {
+        let Ok(mut bytes) = BudgetedInput::reserve(bytes, Arc::clone(&self.pending_input_bytes))
+        else {
             // The pane's queued-but-unsent bytes already hit the cap: a slow
             // or stalled remote socket combined with repeated huge pastes
             // could otherwise pin unbounded memory. Same remedy as the
             // channel-full case below — invalidate the generation so the
             // manager closes it and all later input is rejected until a
             // fresh attach completes.
-            let _guard = self.generation_guard.lock();
-            if self.generation.load(Ordering::Acquire) == generation {
-                self.generation
-                    .store(DISCONNECTED_GENERATION, Ordering::Release);
-            }
+            self.end_generation(generation);
             return false;
         };
+        bytes.held_until_read = held;
         match self.command_tx.try_send(RemoteCommand::Input {
             generation,
             size: *self.desired_size.lock(),
             bytes,
         }) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.sleeper.wake();
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 // Once any byte sequence is dropped, continuing the same raw
                 // stream would hide corruption from both ends. Invalidate the
                 // generation so the manager closes it and all later input is
                 // rejected until a fresh attach completes.
-                let _guard = self.generation_guard.lock();
-                if self.generation.load(Ordering::Acquire) == generation {
-                    self.generation
-                        .store(DISCONNECTED_GENERATION, Ordering::Release);
-                }
+                self.end_generation(generation);
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
         }
+    }
+
+    fn end_generation(&self, generation: u64) {
+        let guard = self.generation_guard.lock();
+        if self.generation.load(Ordering::Acquire) == generation {
+            self.generation
+                .store(DISCONNECTED_GENERATION, Ordering::Release);
+        }
+        drop(guard);
+        self.sleeper.wake();
+    }
+
+    pub(crate) fn answers(&self) -> AnswerSender {
+        AnswerSender {
+            command_tx: self.command_tx.clone(),
+            sleeper: Arc::clone(&self.sleeper),
+            desired_size: Arc::clone(&self.desired_size),
+            generation: Arc::clone(&self.generation),
+            attached_as: self.generation.load(Ordering::Acquire),
+            pending_input_bytes: Arc::clone(&self.pending_input_bytes),
+        }
+    }
+
+    pub(crate) fn attached_as(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let takes_input = generation != DISCONNECTED_GENERATION
+            && self.state.lock().accepts_input()
+            && !self.shutdown.load(Ordering::Acquire);
+        takes_input.then_some(generation)
+    }
+
+    pub(crate) fn takes_answer(&self, len: usize) -> bool {
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        pending + len <= REMOTE_INPUT_PENDING_BYTE_CAP && !self.command_tx.is_full()
+    }
+
+    pub(crate) fn has_room_for(&self, waiting: usize) -> bool {
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        let charge = waiting.max(REMOTE_INPUT_PENDING_MIN_CHARGE);
+        self.command_tx.len() < WAITING_INPUTS_ON_THE_WAY
+            && (pending == 0 || pending + charge <= WAITING_BYTES_ON_THE_WAY)
     }
 
     pub(crate) fn resize(&self, size: GridSize) -> bool {
@@ -781,35 +1249,23 @@ impl RemoteConnectionHandle {
         if generation == DISCONNECTED_GENERATION {
             return true;
         }
-        match self
+        let sent = self
             .command_tx
-            .try_send(RemoteCommand::Resize { generation, size })
-        {
+            .try_send(RemoteCommand::Resize { generation, size });
+        self.sleeper.wake();
+        match sent {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
-    pub(crate) fn manual_retry(&self, credentials: RemoteConnectionCredentials) -> bool {
-        if !matches!(self.state(), RemoteAttachState::Detached)
-            || self.shutdown.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        *self.credentials.lock() = credentials;
-        if self
-            .command_tx
-            .try_send(RemoteCommand::ManualRetry)
-            .is_err()
-        {
-            return false;
-        }
-        let _ = self.wake_tx.try_send(());
-        true
-    }
-
     pub(crate) fn state(&self) -> RemoteAttachState {
         self.state.lock().clone()
+    }
+
+    pub(crate) fn attached_instance(&self) -> Option<String> {
+        let instance = self.attached_instance.lock();
+        (!instance.is_empty()).then(|| instance.clone())
     }
 
     /// Returns the current generation's completed lazy-backfill result.
@@ -839,7 +1295,10 @@ impl RemoteConnectionHandle {
     /// winit event-loop thread. Synchronous control/DNS calls honor their own
     /// deadlines but cannot be interrupted by the shutdown command, so even a
     /// bounded join must not run inline while closing a pane or window.
-    pub(crate) fn shutdown_and_join(self) {
+    pub(crate) fn shutdown_and_join(self)
+    where
+        T: Send + 'static,
+    {
         self.request_shutdown();
         std::thread::spawn(move || {
             if !self.shutdown_and_join_timeout(Self::JOIN_TIMEOUT) {
@@ -883,12 +1342,49 @@ impl RemoteConnectionHandle {
     fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.command_tx.try_send(RemoteCommand::Shutdown);
+        self.sleeper.wake();
         let _ = self.wake_tx.try_send(());
         let _ = self.scrollback_wake_tx.try_send(());
     }
 }
 
-impl Drop for RemoteConnectionHandle {
+impl RemoteConnectionHandle {
+    pub(crate) fn device(&self) -> Option<(DeviceName, Arc<dyn DeviceLink>)> {
+        match &*self.credentials.lock() {
+            RemoteTarget::Address(_) => None,
+            RemoteTarget::Device { device, link, .. } => Some((device.clone(), Arc::clone(link))),
+        }
+    }
+
+    pub(crate) fn manual_retry(&self, target: impl Into<RemoteTarget>) -> bool {
+        if !matches!(self.state(), RemoteAttachState::Detached)
+            || self.shutdown.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let target = target.into();
+        let previous = std::mem::replace(&mut *self.credentials.lock(), target.clone());
+        if !target.shares_link_with(&previous) {
+            target.wake_on_change(&self.wake_tx, &self.sleeper);
+        }
+        if self
+            .command_tx
+            .try_send(RemoteCommand::ManualRetry)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.wake_tx.try_send(());
+        true
+    }
+
+    pub(crate) fn take_over(&self) -> bool {
+        matches!(self.state(), RemoteAttachState::Held(_))
+            && self.command_tx.try_send(RemoteCommand::TakeOver).is_ok()
+    }
+}
+
+impl<T> Drop for RemoteConnectionHandle<T> {
     fn drop(&mut self) {
         self.request_shutdown();
     }
@@ -898,18 +1394,20 @@ impl Drop for RemoteConnectionHandle {
 /// shared terminal/state/overview objects stored on its remote surface.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_remote_connection(
-    credentials: RemoteConnectionCredentials,
+    pane: impl Into<ListedPane>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
+    attempts_past_largest: Arc<AtomicU64>,
     overview: crate::io_thread::OverviewPublish,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: impl EventPort,
     window_id: WindowId,
     pane_id: PaneId,
 ) -> std::io::Result<RemoteConnectionHandle> {
     spawn_remote_connection_with_clock(
-        credentials,
+        pane,
         terminal,
         state,
+        attempts_past_largest,
         overview,
         proxy,
         window_id,
@@ -921,17 +1419,18 @@ pub(crate) fn spawn_remote_connection(
 /// Clock-injectable production seam used by deterministic reconnect tests.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
-    credentials: RemoteConnectionCredentials,
+    pane: impl Into<ListedPane>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
+    attempts_past_largest: Arc<AtomicU64>,
     overview: crate::io_thread::OverviewPublish,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: impl EventPort,
     window_id: WindowId,
     pane_id: PaneId,
     clock: C,
 ) -> std::io::Result<RemoteConnectionHandle> {
     spawn_connection_manager(
-        credentials,
+        pane,
         terminal,
         state,
         IpcConnectionFactory,
@@ -941,12 +1440,13 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
             window_id,
             pane_id,
             overview: RemoteOverviewPublisher::new(overview),
+            attempts_past_largest,
         },
     )
 }
 
 fn spawn_connection_manager<F, C, N>(
-    credentials: RemoteConnectionCredentials,
+    pane: impl Into<ListedPane>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     factory: F,
@@ -965,8 +1465,21 @@ where
     let (done_tx, done_rx) = crossbeam_channel::bounded(COMPLETION_CHANNEL_CAPACITY);
     let generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
     let generation_guard = Arc::new(Mutex::new(()));
-    let credentials = Arc::new(Mutex::new(credentials));
-    let desired_size = Arc::new(Mutex::new(terminal.lock().size));
+    let ListedPane {
+        target,
+        server_instance,
+        mirrored,
+    } = pane.into();
+    let (sleeper, wakes) = wake_pair()?;
+    let sleeper = Arc::new(sleeper);
+    target.wake_on_change(&wake_tx, &sleeper);
+    let credentials = Arc::new(Mutex::new(target));
+    let (viewer_size, mirrored) = mirrored.unzip();
+    if let Some(mirrored) = &mirrored {
+        mirrored.wake_on_news(&sleeper);
+    }
+    let desired_size = viewer_size.unwrap_or_else(|| terminal.lock().size);
+    let desired_size = Arc::new(Mutex::new(desired_size));
     let scrollback_requested_generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
     let shutdown = Arc::new(AtomicBool::new(false));
     let scrollback = Arc::new(Mutex::new(None));
@@ -975,10 +1488,18 @@ where
     let thread_shutdown = Arc::clone(&shutdown);
     let handle_state = Arc::clone(&state);
     let scrollback_credentials = Arc::clone(&credentials);
-    let scrollback_factory = factory.clone();
+    let attached_instance = Arc::new(Mutex::new(String::new()));
+    let scrollback_factory = AttachedInstanceOnly {
+        factory: factory.clone(),
+        attached: Arc::clone(&attached_instance),
+    };
     let scrollback_generation = Arc::clone(&generation);
     let scrollback_generation_guard = Arc::clone(&generation_guard);
     let worker_requested_generation = Arc::clone(&scrollback_requested_generation);
+    let repaints_announced = Arc::new(AtomicU64::new(0));
+    let worker_repaints_announced = Arc::clone(&repaints_announced);
+    let styled_history = Arc::new(StyledHistory::new(Arc::clone(&sleeper)));
+    let worker_styled_history = Arc::clone(&styled_history);
     let scrollback_shutdown = Arc::clone(&shutdown);
     let worker_cache = Arc::clone(&scrollback);
     let scrollback_notifier = notifier.clone();
@@ -993,6 +1514,8 @@ where
                 scrollback_generation,
                 scrollback_generation_guard,
                 worker_requested_generation,
+                worker_repaints_announced,
+                worker_styled_history,
                 scrollback_shutdown,
                 scrollback_wake_rx,
                 worker_cache,
@@ -1009,25 +1532,32 @@ where
     let manager_credentials = Arc::clone(&credentials);
     let manager_generation_guard = Arc::clone(&generation_guard);
     let manager_scrollback = Arc::clone(&scrollback);
+    let manager_attached_instance = Arc::clone(&attached_instance);
     let manager_join = match std::thread::Builder::new()
         .name("noa-remote-attach".to_string())
         .spawn(move || {
             run_connection_manager(
                 manager_credentials,
+                server_instance,
+                mirrored,
                 terminal,
                 state,
                 factory,
                 clock,
                 notifier,
                 command_rx,
+                wakes,
                 wake_rx,
                 manager_requested_generation,
+                repaints_announced,
+                styled_history,
                 manager_scrollback_wake_tx,
                 thread_generation,
                 manager_generation_guard,
                 thread_shutdown,
                 manager_desired_size,
                 manager_scrollback,
+                manager_attached_instance,
             );
             let _ = manager_done_tx.try_send(());
         }) {
@@ -1043,6 +1573,7 @@ where
 
     Ok(RemoteConnectionHandle {
         command_tx,
+        sleeper,
         wake_tx,
         scrollback_wake_tx,
         credentials,
@@ -1053,6 +1584,7 @@ where
         state: handle_state,
         scrollback,
         pending_input_bytes,
+        attached_instance,
         done_rx,
         joins: vec![manager_join, scrollback_join],
     })
@@ -1060,35 +1592,57 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn run_connection_manager<F, C, N>(
-    credentials: Arc<Mutex<RemoteConnectionCredentials>>,
+    target: Arc<Mutex<RemoteTarget>>,
+    listed_instance: Option<String>,
+    mirrored: Option<Arc<MirroredPane>>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
-    mut factory: F,
+    factory: F,
     clock: C,
     notifier: N,
     command_rx: Receiver<RemoteCommand>,
+    wakes: Wakes,
     wake_rx: Receiver<()>,
     scrollback_requested_generation: Arc<AtomicU64>,
+    repaints_announced: Arc<AtomicU64>,
+    styled_history: Arc<StyledHistory>,
     scrollback_wake_tx: Sender<()>,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
     shutdown: Arc<AtomicBool>,
     desired_size: Arc<Mutex<GridSize>>,
     scrollback: Arc<Mutex<Option<CachedRemoteScrollback>>>,
+    scrollback_instance: Arc<Mutex<String>>,
 ) where
     F: ConnectionFactory,
     C: Clock,
     N: ConnectionNotifier,
 {
+    let mut factory = AsMirrored {
+        factory,
+        pane: mirrored.clone(),
+        link: None,
+    };
+    let rest = |holder: Holder| {
+        holder.show_in(&terminal);
+        publish_state(&state, RemoteAttachState::Held(holder), &notifier);
+    };
+    let rest_after_a_takeover = || match &mirrored {
+        Some(_) => rest(Holder::default()),
+        None => publish_state(&state, RemoteAttachState::Detached, &notifier),
+    };
     let mut stream = noa_vt::Stream::new();
     let mut next_generation = DISCONNECTED_GENERATION;
     let mut scheduled_retry = false;
-    // Server instance the current credentials were last attached under. An
+    let mut attempts_past_largest = 0;
+    // Server instance the current credentials were listed or last attached under. An
     // automatic reconnect that lands on a *different* instance must not
     // re-attach: the server restarted, its pane ids restarted from 1, and
     // `credentials.pane_id` may now name an unrelated pane (B01, 2026-09
-    // audit). Only a manual retry (fresh user intent) adopts a new instance.
-    let mut attached_instance: Option<String> = None;
+    // audit). Only a manual retry (fresh user intent) of a pane that was attached
+    // adopts a new instance.
+    let mut is_only_listed = listed_instance.is_some();
+    let mut expected_instance = listed_instance;
     publish_state(&state, RemoteAttachState::disconnected(), &notifier);
 
     loop {
@@ -1097,18 +1651,32 @@ fn run_connection_manager<F, C, N>(
             break;
         }
 
-        if matches!(*state.lock(), RemoteAttachState::Detached) {
-            if !wait_for_manual_retry(&state, &command_rx, &shutdown, &notifier) {
-                break;
+        let rests = match *state.lock() {
+            RemoteAttachState::Detached | RemoteAttachState::Held(_) => true,
+            RemoteAttachState::Connected | RemoteAttachState::Reconnecting { .. } => false,
+        };
+        if rests {
+            match wait_for_manual_retry(&state, &command_rx, &shutdown, &notifier) {
+                Some(Wanted::Retry) => scheduled_retry = true,
+                Some(Wanted::Takeover) => {
+                    if let Some(mirrored) = &mirrored {
+                        mirrored.take_over_next();
+                    }
+                    scheduled_retry = false;
+                }
+                None => break,
             }
-            attached_instance = None;
-            scheduled_retry = true;
+            if !is_only_listed && mirrored.is_none() {
+                expected_instance = None;
+            }
         }
 
         if scheduled_retry {
             let delay = match *state.lock() {
                 RemoteAttachState::Reconnecting { delay, .. } => delay,
-                RemoteAttachState::Connected | RemoteAttachState::Detached => continue,
+                RemoteAttachState::Connected
+                | RemoteAttachState::Detached
+                | RemoteAttachState::Held(_) => continue,
             };
             if discard_inactive_commands(&command_rx, &shutdown) {
                 break;
@@ -1121,30 +1689,47 @@ fn run_connection_manager<F, C, N>(
             }
         }
 
-        let current_credentials = credentials.lock().clone();
+        let Some(route) = wait_for_route_unless_shutdown(&target, &wake_rx, &shutdown) else {
+            break;
+        };
+        let remote_pane_id = route.pane_id();
+        let watch = route.watch();
+        factory.link = route.link();
         let connection = establish_connection(
             &mut factory,
-            &current_credentials,
+            route,
             &terminal,
             &desired_size,
             &mut stream,
             &notifier,
-            attached_instance.as_deref(),
+            expected_instance.as_deref(),
         );
         let EstablishedConnection {
             mut control,
             mut attach,
             size: established_size,
+            seed_positions,
         } = match connection {
             Ok(connection) => connection,
             Err(EstablishFailure::ServerReplaced) => {
                 publish_state(&state, RemoteAttachState::Detached, &notifier);
+                if is_only_listed {
+                    notifier.listed_server_is_gone();
+                }
                 scheduled_retry = true;
                 continue;
             }
+            Err(EstablishFailure::TakenOver) => {
+                rest_after_a_takeover();
+                continue;
+            }
             Err(EstablishFailure::Transport) => {
+                if let Some(holder) = mirrored.as_ref().and_then(|pane| pane.take_holder()) {
+                    rest(holder);
+                    continue;
+                }
                 if scheduled_retry {
-                    retry_failed(&state, &notifier);
+                    retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
                 } else {
                     publish_state(&state, RemoteAttachState::disconnected(), &notifier);
                 }
@@ -1152,20 +1737,27 @@ fn run_connection_manager<F, C, N>(
                 continue;
             }
         };
-        attached_instance = Some(control.server_instance_id());
+        let instance = control.server_instance_id();
+        *scrollback_instance.lock() = instance.clone();
+        expected_instance = Some(instance);
+        is_only_listed = false;
+        styled_history.begin(seed_positions);
 
         next_generation = next_nonzero_generation(next_generation);
         store_generation(&generation, &generation_guard, next_generation);
         let latest_size = *desired_size.lock();
         if latest_size != established_size
-            && control
-                .resize_pane(current_credentials.pane_id, latest_size)
-                .is_err()
+            && let Err(failure) = control.resize_pane(remote_pane_id, latest_size)
         {
             store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
-            close_attached_connection(current_credentials.pane_id, &mut control, &mut attach);
+            let outcome = outcome_of_refused_resize(failure, &mut attach, &shutdown);
+            close_attached_connection(remote_pane_id, &mut control, &mut attach);
+            if matches!(outcome, ConnectedOutcome::TakenOver) {
+                rest_after_a_takeover();
+                continue;
+            }
             if scheduled_retry {
-                retry_failed(&state, &notifier);
+                retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
             } else {
                 publish_state(&state, RemoteAttachState::disconnected(), &notifier);
             }
@@ -1179,10 +1771,14 @@ fn run_connection_manager<F, C, N>(
             &scrollback_wake_tx,
         );
         let outcome = run_connected(
-            current_credentials.pane_id,
+            remote_pane_id,
             next_generation,
             &mut control,
-            &mut attach,
+            &mut AttachOverRoute {
+                attach: &mut attach,
+                route: &watch,
+                wakes: &wakes,
+            },
             &terminal,
             &mut stream,
             &notifier,
@@ -1192,17 +1788,46 @@ fn run_connection_manager<F, C, N>(
             &shutdown,
             &scrollback,
             &scrollback_requested_generation,
+            &repaints_announced,
+            &styled_history,
             &scrollback_wake_tx,
             &desired_size,
             latest_size,
         );
         store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
-        close_attached_connection(current_credentials.pane_id, &mut control, &mut attach);
+        if watch.holds() {
+            close_attached_connection(remote_pane_id, &mut control, &mut attach);
+        }
         if matches!(outcome, ConnectedOutcome::Shutdown) || shutdown.load(Ordering::Acquire) {
             break;
         }
+        if matches!(outcome, ConnectedOutcome::TakenOver) {
+            rest_after_a_takeover();
+            continue;
+        }
         publish_state(&state, RemoteAttachState::disconnected(), &notifier);
         scheduled_retry = true;
+    }
+}
+
+fn wait_for_route_unless_shutdown(
+    target: &Mutex<RemoteTarget>,
+    wake_rx: &Receiver<()>,
+    shutdown: &AtomicBool,
+) -> Option<RemoteRoute> {
+    let target = target.lock().clone();
+    if let RemoteTarget::Address(credentials) = &target {
+        return Some(credentials.into());
+    }
+    loop {
+        wake_rx.try_iter().for_each(drop);
+        if shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(route) = target.route() {
+            return Some(route);
+        }
+        wake_rx.recv().ok()?;
     }
 }
 
@@ -1229,18 +1854,21 @@ fn schedule_scrollback_backfill(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_scrollback_worker<F, N>(
-    credentials: Arc<Mutex<RemoteConnectionCredentials>>,
+fn run_scrollback_worker<T, F, N>(
+    credentials: Arc<Mutex<T>>,
     mut factory: F,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
     requested_generation: Arc<AtomicU64>,
+    repaints_announced: Arc<AtomicU64>,
+    styled_history: Arc<StyledHistory>,
     shutdown: Arc<AtomicBool>,
     wake_rx: Receiver<()>,
     cache: Arc<Mutex<Option<CachedRemoteScrollback>>>,
     terminal: Arc<Mutex<Terminal>>,
     notifier: N,
 ) where
+    T: Clone + Into<RemoteTarget>,
     F: ConnectionFactory,
     N: ConnectionNotifier,
 {
@@ -1266,6 +1894,7 @@ fn run_scrollback_worker<F, N>(
             }
         }
 
+        let repaints_before_fetch = repaints_announced.load(Ordering::Acquire);
         let requested = requested_generation.swap(DISCONNECTED_GENERATION, Ordering::AcqRel);
         if requested == DISCONNECTED_GENERATION
             || generation.load(Ordering::Acquire) != requested
@@ -1274,9 +1903,42 @@ fn run_scrollback_worker<F, N>(
             continue;
         }
 
-        let current_credentials = credentials.lock().clone();
-        let snapshot = match fetch_scrollback(&mut factory, &current_credentials) {
-            Ok(snapshot) => snapshot,
+        let target = credentials.lock().clone().into();
+        let awaited = styled_history.awaited();
+        if awaited.is_none() && styled_history.is_in_use() {
+            continue;
+        }
+        let is_outdated = || {
+            shutdown.load(Ordering::Acquire)
+                || generation.load(Ordering::Acquire) != requested
+                || repaints_announced.load(Ordering::Acquire) != repaints_before_fetch
+                || styled_history.awaited() != awaited
+        };
+        let history = match awaited {
+            Some(seed) => {
+                styled_history::fetch(&mut factory, &target, seed, &terminal, is_outdated)
+                    .map(|fetched| History::Styled(seed, fetched))
+            }
+            None => fetch_scrollback(&mut factory, &target).map(History::Text),
+        };
+        let snapshot = match history {
+            Ok(History::Text(snapshot)) => snapshot,
+            Ok(History::Styled(seed, fetched)) => {
+                let _guard = generation_guard.lock();
+                if is_outdated() {
+                    continue;
+                }
+                let inserted = match fetched {
+                    Fetched::Outdated => continue,
+                    Fetched::Refused => None,
+                    Fetched::OldestFirst(pages) => {
+                        terminal.lock().insert_history_before(seed.here, pages)
+                    }
+                };
+                styled_history.settle(inserted.map_or(Fate::Refused, |_| Fate::Inserted));
+                notifier.redraw();
+                continue;
+            }
             Err(ScrollbackFetchFailure::ReadScopeDenied) => {
                 read_denied_generation = requested;
                 continue;
@@ -1284,9 +1946,7 @@ fn run_scrollback_worker<F, N>(
             Err(ScrollbackFetchFailure::Transient) => {
                 let should_retry = {
                     let _guard = generation_guard.lock();
-                    if shutdown.load(Ordering::Acquire)
-                        || generation.load(Ordering::Acquire) != requested
-                    {
+                    if is_outdated() {
                         false
                     } else {
                         requested_generation.store(requested, Ordering::Release);
@@ -1305,7 +1965,7 @@ fn run_scrollback_worker<F, N>(
             }
         };
         let _guard = generation_guard.lock();
-        if shutdown.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != requested {
+        if is_outdated() {
             continue;
         }
         let merged = merge_scrollback_snapshot(&terminal, &snapshot);
@@ -1370,23 +2030,33 @@ fn store_generation(generation: &AtomicU64, guard: &Mutex<()>, value: u64) {
     generation.store(value, Ordering::Release);
 }
 
+enum History {
+    Text(RemoteScrollbackSnapshot),
+    Styled(SeedPositions, Fetched),
+}
+
 fn fetch_scrollback<F: ConnectionFactory>(
     factory: &mut F,
-    credentials: &RemoteConnectionCredentials,
+    target: &RemoteTarget,
 ) -> Result<RemoteScrollbackSnapshot, ScrollbackFetchFailure> {
-    let mut control = factory
-        .connect(
-            &credentials.endpoint.control_url(),
-            credentials.token.expose(),
-            scrollback_scopes(),
-        )
+    let (mut control, pane_id) = connect_to_read(factory, target)?;
+    control
+        .get_scrollback(pane_id)
+        .map_err(|_| ScrollbackFetchFailure::Transient)
+}
+
+fn connect_to_read<F: ConnectionFactory>(
+    factory: &mut F,
+    target: &RemoteTarget,
+) -> Result<(F::Control, u64), ScrollbackFetchFailure> {
+    let route = target.route().ok_or(ScrollbackFetchFailure::Transient)?;
+    let control = route
+        .connect(factory, scrollback_scopes())
         .map_err(|_| ScrollbackFetchFailure::Transient)?;
     if !control.granted_scopes().contains(noa_ipc::Scope::Read) {
         return Err(ScrollbackFetchFailure::ReadScopeDenied);
     }
-    control
-        .get_scrollback(credentials.pane_id)
-        .map_err(|_| ScrollbackFetchFailure::Transient)
+    Ok((control, route.pane_id()))
 }
 
 /// The primary-screen text `merge_scrollback_snapshot` compares a fetched
@@ -1528,6 +2198,7 @@ enum EstablishFailure {
     /// process from the one `expected_instance` was attached under. Nothing
     /// was reserved or resized; the caller must stop auto-reconnecting.
     ServerReplaced,
+    TakenOver,
 }
 
 impl From<TransportFailure> for EstablishFailure {
@@ -1536,9 +2207,22 @@ impl From<TransportFailure> for EstablishFailure {
     }
 }
 
+impl From<AttachFailure> for EstablishFailure {
+    fn from(failure: AttachFailure) -> Self {
+        match failure {
+            AttachFailure::Transport => Self::Transport,
+            AttachFailure::TakenOver => Self::TakenOver,
+        }
+    }
+}
+
+pub(crate) fn is_another_instance(expected: &str, found: &str) -> bool {
+    !expected.is_empty() && !found.is_empty() && expected != found
+}
+
 fn establish_connection<F, N>(
     factory: &mut F,
-    credentials: &RemoteConnectionCredentials,
+    route: impl Into<RemoteRoute>,
     terminal: &Arc<Mutex<Terminal>>,
     desired_size: &Arc<Mutex<GridSize>>,
     stream: &mut noa_vt::Stream,
@@ -1553,11 +2237,9 @@ where
     // Connection generations are independent byte streams, so never let
     // parser residue from the previous server consume the new seed.
     *stream = noa_vt::Stream::new();
-    let mut control = factory.connect(
-        &credentials.endpoint.control_url(),
-        credentials.token.expose(),
-        requested_scopes(),
-    )?;
+    let route = route.into();
+    let pane_id = route.pane_id();
+    let mut control = route.connect(factory, requested_scopes())?;
     if !control.granted_scopes().contains(noa_ipc::Scope::Attach) {
         return Err(EstablishFailure::Transport);
     }
@@ -1565,46 +2247,50 @@ where
     // dropping `control` here closes the control socket without a reserve.
     let instance = control.server_instance_id();
     if let Some(expected) = expected_instance
-        && !expected.is_empty()
-        && !instance.is_empty()
-        && expected != instance
+        && is_another_instance(expected, &instance)
     {
         log::warn!(
-            "remote attach: server at {} restarted (instance {expected} -> {instance}); pane {} may now be a different pane, not re-attaching automatically",
-            credentials.endpoint.authority(),
-            credentials.pane_id
+            "remote attach: server at {} restarted (instance {expected} -> {instance}); pane {pane_id} may now be a different pane, not re-attaching automatically",
+            route.place()
         );
         return Err(EstablishFailure::ServerReplaced);
     }
     // Claim the single-attach lease before mutating the authoritative remote
     // PTY. A losing client must not resize the pane currently owned by the
     // winning attach generation.
-    let reservation = control.reserve_attach(credentials.pane_id)?;
+    let reservation = control.reserve_attach(pane_id)?;
     let initial_size = *desired_size.lock();
-    if control
-        .resize_pane(credentials.pane_id, initial_size)
-        .is_err()
-    {
-        let _ = control.detach(credentials.pane_id);
-        return Err(EstablishFailure::Transport);
+    let prepared = control
+        .resize_pane(pane_id, initial_size)
+        .and_then(|()| control.tell_colors(pane_id));
+    if let Err(failure) = prepared {
+        let _ = control.detach(pane_id);
+        return Err(failure.into());
     }
-    let mut attach = match control.open_reserved_attach(credentials.pane_id, &reservation) {
+    let mut attach = match control.open_reserved_attach(pane_id, &reservation) {
         Ok(attach) => attach,
         Err(error) => {
-            let _ = control.detach(credentials.pane_id);
+            let _ = control.detach(pane_id);
             return Err(error.into());
         }
     };
     if attach.set_poll_timeout(REMOTE_ATTACH_POLL_TIMEOUT).is_err() {
-        close_attached_connection(credentials.pane_id, &mut control, &mut attach);
+        close_attached_connection(pane_id, &mut control, &mut attach);
         return Err(EstablishFailure::Transport);
     }
+    let at_the_host = attach.seed_history();
     let seed = attach.take_seed();
-    feed_remote_seed(stream, terminal, &seed, initial_size, notifier);
+    let seed_size = control.size_after_resize(initial_size);
+    let shown = feed_remote_seed(stream, terminal, &seed, seed_size, notifier);
+    if attach.applied(seed.len()).is_err() {
+        close_attached_connection(pane_id, &mut control, &mut attach);
+        return Err(EstablishFailure::Transport);
+    }
     Ok(EstablishedConnection {
         control,
         attach,
         size: initial_size,
+        seed_positions: shown.positions(at_the_host),
     })
 }
 
@@ -1613,7 +2299,7 @@ fn run_connected<C, N>(
     pane_id: u64,
     generation: u64,
     control: &mut C,
-    attach: &mut C::Attach,
+    attach: &mut impl AttachTransport,
     terminal: &Arc<Mutex<Terminal>>,
     stream: &mut noa_vt::Stream,
     notifier: &N,
@@ -1623,6 +2309,8 @@ fn run_connected<C, N>(
     shutdown: &AtomicBool,
     scrollback: &Arc<Mutex<Option<CachedRemoteScrollback>>>,
     scrollback_requested_generation: &AtomicU64,
+    repaints_announced: &AtomicU64,
+    styled_history: &StyledHistory,
     scrollback_wake_tx: &Sender<()>,
     desired_size: &Mutex<GridSize>,
     mut applied_size: GridSize,
@@ -1645,6 +2333,16 @@ where
     let mut redraw_deadline: Option<Instant> = None;
     let mut last_redraw: Option<Instant> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
+    let mut view = View::Follows;
+    let is_history_styled = styled_history.is_in_use();
+    let mut lacks_dropped_rows = is_history_styled;
+    let mut history_due: Option<AfterCalm> = None;
+    let mut repaint_for_history = RepaintForHistory::default();
+    let mut size = SizeShown::of(terminal.lock().size);
+    let mut lacks_a_repaint_of_its_size = false;
+    let mut is_a_repaint_under_way = false;
+    let mut held_until_read = Vec::new();
+    let mut held_until_pong = None;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return ConnectedOutcome::Shutdown;
@@ -1662,7 +2360,7 @@ where
         }
         for _ in 0..MAX_COMMANDS_PER_POLL {
             match command_rx.try_recv() {
-                Ok(command) => {
+                Ok(mut command) => {
                     if let RemoteCommand::Input {
                         generation: command_generation,
                         size,
@@ -1671,14 +2369,19 @@ where
                         && *command_generation == generation
                         && *size != applied_size
                     {
-                        if control.resize_pane(pane_id, *size).is_err() {
-                            return ConnectedOutcome::Disconnected;
+                        if let Err(failure) = control.resize_pane(pane_id, *size) {
+                            return outcome_of_refused_resize(failure, attach, shutdown);
                         }
                         applied_size = *size;
                     }
+                    if let RemoteCommand::Input { bytes, .. } = &mut command {
+                        held_until_read.extend(bytes.held_until_read.take());
+                    }
                     match service_connected_command(command, generation, pane_id, control, attach) {
                         CommandOutcome::Continue => {}
-                        CommandOutcome::Disconnected => return ConnectedOutcome::Disconnected,
+                        CommandOutcome::Disconnected => {
+                            return outcome_of_refused_request(attach, shutdown);
+                        }
                         CommandOutcome::Shutdown => return ConnectedOutcome::Shutdown,
                     }
                 }
@@ -1686,57 +2389,316 @@ where
                 Err(TryRecvError::Disconnected) => return ConnectedOutcome::Shutdown,
             }
         }
+        if held_until_pong.is_none() && !held_until_read.is_empty() {
+            if attach.send_ping().is_err() {
+                return outcome_of_refused_request(attach, shutdown);
+            }
+            held_until_pong = Some(std::mem::take(&mut held_until_read));
+        }
         let latest_size = *desired_size.lock();
         if latest_size != applied_size {
-            if control.resize_pane(pane_id, latest_size).is_err() {
-                return ConnectedOutcome::Disconnected;
+            if let Err(failure) = control.resize_pane(pane_id, latest_size) {
+                return outcome_of_refused_resize(failure, attach, shutdown);
             }
             applied_size = latest_size;
         }
-        match attach.poll_raw() {
-            Ok(Some(bytes)) => {
+        if let Err(failure) = control.tell_colors(pane_id) {
+            return outcome_of_refused_resize(failure, attach, shutdown);
+        }
+        let (here, is_at_the_bottom, is_resized_by_the_host) = {
+            let terminal = terminal.lock();
+            let is_at_the_bottom = terminal.viewport_offset() == 0;
+            (terminal.size, is_at_the_bottom, control.takes_a_new_size())
+        };
+        if is_resized_by_the_host {
+            lacks_a_repaint_of_its_size = true;
+            styled_history.follow(None);
+        }
+        if let View::Kept { unapplied_bytes } = view
+            && is_at_the_bottom
+        {
+            if attach.ask_for_a_repaint(unapplied_bytes).is_err() {
+                return outcome_of_refused_request(attach, shutdown);
+            }
+            view = View::AwaitsARepaint;
+            lacks_a_repaint_of_its_size = false;
+            is_a_repaint_under_way = true;
+        }
+        lacks_dropped_rows = lacks_dropped_rows && !has_merged_history(scrollback, generation);
+        if size.has_changed_to(here)
+            && !is_resized_by_the_host
+            && lacks_dropped_rows
+            && matches!(view, View::Follows)
+        {
+            if is_history_styled {
+                let now = Instant::now();
+                styled_history.follow(None);
+                repaint_for_history.want(now);
+                repaint_for_history.output_at(now);
+            } else {
+                lacks_a_repaint_of_its_size = true;
+            }
+        }
+        match styled_history.take_fate() {
+            Some(Fate::Inserted) => {
+                lacks_dropped_rows = false;
+                repaint_for_history.history_arrived();
+            }
+            Some(Fate::Refused) => repaint_for_history.want(Instant::now()),
+            None => {}
+        }
+        if (lacks_a_repaint_of_its_size || repaint_for_history.is_due(Instant::now()))
+            && !is_a_repaint_under_way
+            && is_at_the_bottom
+            && matches!(view, View::Follows)
+        {
+            if std::mem::take(&mut lacks_a_repaint_of_its_size) {
+                repaint_for_history = RepaintForHistory::default();
+            } else {
+                repaint_for_history.is_on_its_way();
+            }
+            is_a_repaint_under_way = true;
+            styled_history.follow(None);
+            if attach.ask_for_a_repaint(0).is_err() {
+                return outcome_of_refused_request(attach, shutdown);
+            }
+        }
+        if history_due.is_some_and(|calm| Instant::now() >= calm.due_at()) {
+            history_due = None;
+            schedule_scrollback_backfill(
+                generation,
+                scrollback_requested_generation,
+                scrollback_wake_tx,
+            );
+        }
+        match attach.received_output() {
+            Ok(Some(AttachOutput::RepaintAnnounced)) => {
                 heartbeat.record_activity(Instant::now());
+                is_a_repaint_under_way = true;
                 let _guard = generation_guard.lock();
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
                 }
-                let outcome = feed_remote_bytes(stream, terminal, &bytes, notifier);
-                if outcome.left_alternate_screen {
-                    schedule_scrollback_backfill(
-                        generation,
-                        scrollback_requested_generation,
-                        scrollback_wake_tx,
-                    );
-                }
-                retry_pending_scrollback_merge(terminal, generation, scrollback);
+                scrollback_requested_generation.store(DISCONNECTED_GENERATION, Ordering::Release);
+                repaints_announced.fetch_add(1, Ordering::AcqRel);
+                *scrollback.lock() = None;
+                styled_history.follow(None);
+                repaint_for_history.is_on_its_way();
+                history_due = None;
+            }
+            Ok(Some(AttachOutput::Repaint {
+                seed,
+                cols,
+                rows,
+                history,
+            })) => {
                 let now = Instant::now();
-                let (paint_now, deadline) =
-                    remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
-                redraw_deadline = deadline;
-                if paint_now {
-                    last_redraw = Some(now);
-                    notifier.redraw();
+                heartbeat.record_activity(now);
+                is_a_repaint_under_way = false;
+                let guard = generation_guard.lock();
+                if active_generation.load(Ordering::Acquire) != generation {
+                    return ConnectedOutcome::Disconnected;
+                }
+                let shown = terminal.lock();
+                if shown.viewport_offset() > 0 {
+                    view = view.kept_after(seed.len());
+                    continue;
+                }
+                let seed_size = GridSize::new(cols, rows);
+                size.repainted(seed_size, shown.size);
+                *stream = noa_vt::Stream::new();
+                let shown = show_seed(stream, shown, &seed, seed_size, notifier);
+                styled_history.follow(shown.positions(history));
+                drop(guard);
+                view = View::Follows;
+                lacks_dropped_rows = true;
+                repaint_for_history.is_on_its_way();
+                history_due = Some(if is_history_styled {
+                    AfterCalm::soon_after(now)
+                } else {
+                    AfterCalm::however_long_it_takes(now)
+                });
+                (_, redraw_deadline) = remote_redraw_decision(shown.is_synchronized, None, now);
+                last_redraw = Some(now);
+                if attach.applied(seed.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
+            }
+            Ok(Some(AttachOutput::Live(bytes))) if !matches!(view, View::Follows) => {
+                heartbeat.record_activity(Instant::now());
+                if matches!(view, View::Kept { .. }) {
+                    view = view.kept_after(bytes.len());
+                } else if attach.applied(bytes.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
+            }
+            Ok(Some(AttachOutput::Live(bytes))) => {
+                let now = Instant::now();
+                heartbeat.record_activity(now);
+                if let Some(calm) = &mut history_due {
+                    calm.output_at(now);
+                }
+                repaint_for_history.output_at(now);
+                let mut unapplied = &bytes[..];
+                while !unapplied.is_empty() {
+                    let next = unapplied.len().min(attach.bytes_until_acknowledgement());
+                    let (bytes, rest) = unapplied.split_at(next);
+                    unapplied = rest;
+                    let guard = generation_guard.lock();
+                    if active_generation.load(Ordering::Acquire) != generation {
+                        return ConnectedOutcome::Disconnected;
+                    }
+                    terminal.lock().set_serves_clipboard(control.serves_asks());
+                    let outcome = feed_remote_bytes(stream, terminal, bytes, notifier);
+                    if control.is_mirrored() {
+                        notifier.asks(outcome.asks);
+                    }
+                    if outcome.left_alternate_screen && is_history_styled {
+                        repaint_for_history.want(now);
+                    } else if outcome.left_alternate_screen {
+                        schedule_scrollback_backfill(
+                            generation,
+                            scrollback_requested_generation,
+                            scrollback_wake_tx,
+                        );
+                    }
+                    retry_pending_scrollback_merge(terminal, generation, scrollback);
+                    drop(guard);
+                    let now = Instant::now();
+                    let (paint_now, deadline) =
+                        remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
+                    redraw_deadline = deadline;
+                    if paint_now {
+                        last_redraw = Some(now);
+                        notifier.redraw();
+                    }
+                    if attach.applied(bytes.len()).is_err() {
+                        return outcome_of_refused_request(attach, shutdown);
+                    }
                 }
             }
             Ok(None) => {
+                if attach.acknowledge().is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
                 let now = Instant::now();
                 if attach.take_pong() {
                     heartbeat.record_activity(now);
+                    held_until_pong = None;
                 } else {
                     match heartbeat.poll(now) {
-                        HeartbeatAction::Wait => {}
-                        HeartbeatAction::SendPing => {
+                        HeartbeatAction::SendPing if held_until_pong.is_none() => {
                             if attach.send_ping().is_err() {
-                                return ConnectedOutcome::Disconnected;
+                                return outcome_of_refused_request(attach, shutdown);
                             }
+                            held_until_pong = Some(Vec::new());
                         }
+                        HeartbeatAction::Wait | HeartbeatAction::SendPing => {}
                         HeartbeatAction::TimedOut => return ConnectedOutcome::Disconnected,
                     }
                 }
             }
-            Err(_) => return ConnectedOutcome::Disconnected,
+            Err(AttachFailure::TakenOver) => return ConnectedOutcome::TakenOver,
+            Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
+        }
+        if command_rx.is_empty() {
+            let now = Instant::now();
+            let history_waits = repaint_for_history.is_due(now);
+            let repaint_waits =
+                !is_a_repaint_under_way && (lacks_a_repaint_of_its_size || history_waits);
+            let return_looked_for_at = (repaint_waits || matches!(view, View::Kept { .. }))
+                .then(|| now + LOOK_WHETHER_THE_READER_IS_BACK_EVERY);
+            let due = [
+                Some(heartbeat.due_at()),
+                redraw_deadline,
+                notifier.overview_due_at(),
+                history_due.map(AfterCalm::due_at),
+                repaint_for_history.due_at().filter(|_| !history_waits),
+                return_looked_for_at,
+            ];
+            attach.rest(due.into_iter().flatten().min());
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Follows,
+    Kept { unapplied_bytes: usize },
+    AwaitsARepaint,
+}
+
+impl View {
+    fn kept_after(self, received_bytes: usize) -> Self {
+        let before = match self {
+            Self::Kept { unapplied_bytes } => unapplied_bytes,
+            Self::Follows | Self::AwaitsARepaint => 0,
+        };
+        Self::Kept {
+            unapplied_bytes: before + received_bytes,
+        }
+    }
+}
+
+struct SizeShown {
+    here: GridSize,
+    of_a_repaint_that_was_replaced: Option<(GridSize, GridSize)>,
+}
+
+impl SizeShown {
+    fn of(here: GridSize) -> Self {
+        Self {
+            here,
+            of_a_repaint_that_was_replaced: None,
+        }
+    }
+
+    fn has_changed_to(&mut self, here: GridSize) -> bool {
+        std::mem::replace(&mut self.here, here) != here
+    }
+
+    fn repainted(&mut self, seed: GridSize, here: GridSize) {
+        let sizes = (seed != here).then_some((seed, here));
+        self.here = if sizes == self.of_a_repaint_that_was_replaced {
+            here
+        } else {
+            seed
+        };
+        self.of_a_repaint_that_was_replaced = sizes;
+    }
+}
+
+fn has_merged_history(scrollback: &Mutex<Option<CachedRemoteScrollback>>, generation: u64) -> bool {
+    let cached = scrollback.lock();
+    cached
+        .as_ref()
+        .is_some_and(|cached| cached.generation == generation && cached.merged)
+}
+
+fn outcome_of_refused_resize(
+    failure: AttachFailure,
+    attach: &mut impl AttachTransport,
+    shutdown: &AtomicBool,
+) -> ConnectedOutcome {
+    match failure {
+        AttachFailure::TakenOver => ConnectedOutcome::TakenOver,
+        AttachFailure::Transport => outcome_of_refused_request(attach, shutdown),
+    }
+}
+
+fn outcome_of_refused_request(
+    attach: &mut impl AttachTransport,
+    shutdown: &AtomicBool,
+) -> ConnectedOutcome {
+    let deadline = Instant::now() + CLOSE_REASON_TIMEOUT;
+    while Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
+        match attach.poll_raw() {
+            Ok(_) => {}
+            Err(AttachFailure::TakenOver) => return ConnectedOutcome::TakenOver,
+            Err(AttachFailure::Transport) => break,
+        }
+    }
+    ConnectedOutcome::Disconnected
 }
 
 /// Redraw decision for one fed remote batch: whether to paint now, and the
@@ -1769,6 +2731,7 @@ fn remote_redraw_decision(
 
 enum ConnectedOutcome {
     Disconnected,
+    TakenOver,
     Shutdown,
 }
 
@@ -1801,6 +2764,13 @@ impl Heartbeat {
         self.ping_sent_at = None;
     }
 
+    fn due_at(&self) -> Instant {
+        match self.ping_sent_at {
+            Some(sent_at) => sent_at + REMOTE_HEARTBEAT_PONG_TIMEOUT,
+            None => self.last_activity + REMOTE_HEARTBEAT_INTERVAL,
+        }
+    }
+
     fn poll(&mut self, now: Instant) -> HeartbeatAction {
         if let Some(sent_at) = self.ping_sent_at {
             if now.saturating_duration_since(sent_at) >= REMOTE_HEARTBEAT_PONG_TIMEOUT {
@@ -1827,7 +2797,7 @@ fn service_connected_command<C: ControlTransport>(
     current_generation: u64,
     _pane_id: u64,
     _control: &mut C,
-    attach: &mut C::Attach,
+    attach: &mut impl AttachTransport,
 ) -> CommandOutcome {
     match command {
         RemoteCommand::Input {
@@ -1848,7 +2818,7 @@ fn service_connected_command<C: ControlTransport>(
             let _ = (generation, size);
             CommandOutcome::Continue
         }
-        RemoteCommand::ManualRetry => CommandOutcome::Continue,
+        RemoteCommand::ManualRetry | RemoteCommand::TakeOver => CommandOutcome::Continue,
         RemoteCommand::Shutdown => CommandOutcome::Shutdown,
     }
 }
@@ -1859,8 +2829,29 @@ fn feed_remote_seed<N: ConnectionNotifier>(
     seed: &[u8],
     seed_size: GridSize,
     notifier: &N,
-) {
-    let mut terminal = terminal.lock();
+) -> ShownSeed {
+    show_seed(stream, terminal.lock(), seed, seed_size, notifier)
+}
+
+struct ShownSeed {
+    is_synchronized: bool,
+    here: noa_grid::HistoryPosition,
+}
+
+impl ShownSeed {
+    fn positions(&self, at_the_host: Option<HistoryPosition>) -> Option<SeedPositions> {
+        let here = self.here;
+        at_the_host.map(|at_the_host| SeedPositions { at_the_host, here })
+    }
+}
+
+fn show_seed<N: ConnectionNotifier>(
+    stream: &mut noa_vt::Stream,
+    mut terminal: MutexGuard<'_, Terminal>,
+    seed: &[u8],
+    seed_size: GridSize,
+    notifier: &N,
+) -> ShownSeed {
     let latest_size = terminal.size;
     if latest_size != seed_size {
         terminal.resize(seed_size);
@@ -1872,12 +2863,15 @@ fn feed_remote_seed<N: ConnectionNotifier>(
         terminal.resize(latest_size);
     }
     let _ = terminal.take_pending_writes();
-    let _ = terminal.take_pending_clipboard_reads();
-    let _ = terminal.take_pending_clipboard_writes();
-    let _ = terminal.take_pending_kitty_clipboard();
+    let _ = RemoteAsks::take_from(&mut terminal);
+    let _ = terminal.take_pending_bell();
     let progress = terminal.take_pending_progress_update();
     let _ = terminal.take_pending_progress_cue();
     let mouse_shape_changed = terminal.take_mouse_shape_changed();
+    let shown = ShownSeed {
+        is_synchronized: terminal.modes.synchronized_output(),
+        here: terminal.history_position(),
+    };
     notifier.publish_overview(&terminal);
     drop(terminal);
     if let Some(progress) = progress {
@@ -1887,6 +2881,7 @@ fn feed_remote_seed<N: ConnectionNotifier>(
         notifier.mouse_shape_changed();
     }
     notifier.redraw();
+    shown
 }
 
 /// Outcome of feeding one raw batch from the attached remote pane, reported
@@ -1897,6 +2892,7 @@ struct RemoteFeedOutcome {
     /// The terminal's DECSET 2026 state at the end of this batch — mirrors
     /// `feed::TerminalOutput::synchronized_output` on the local pty path.
     synchronized_output: bool,
+    asks: RemoteAsks,
 }
 
 fn feed_remote_bytes<N: ConnectionNotifier>(
@@ -1918,9 +2914,7 @@ fn feed_remote_bytes<N: ConnectionNotifier>(
     let progress_cue = terminal.take_pending_progress_cue();
     let mouse_shape_changed = terminal.take_mouse_shape_changed();
     let _ = terminal.take_pending_writes();
-    let _ = terminal.take_pending_clipboard_reads();
-    let _ = terminal.take_pending_clipboard_writes();
-    let _ = terminal.take_pending_kitty_clipboard();
+    let asks = RemoteAsks::take_from(&mut terminal);
     let _ = terminal.take_pending_window_resize();
     let _ = terminal.take_pending_program_resumes();
     notifier.publish_overview(&terminal);
@@ -1942,6 +2936,7 @@ fn feed_remote_bytes<N: ConnectionNotifier>(
     RemoteFeedOutcome {
         left_alternate_screen,
         synchronized_output,
+        asks,
     }
 }
 
@@ -1954,8 +2949,27 @@ fn close_attached_connection<C: ControlTransport>(
     let _ = control.detach(pane_id);
 }
 
-fn retry_failed<N: ConnectionNotifier>(state: &Arc<Mutex<RemoteAttachState>>, notifier: &N) {
-    state.lock().retry_failed();
+fn retry_failed<N: ConnectionNotifier>(
+    state: &Mutex<RemoteAttachState>,
+    target: &Mutex<RemoteTarget>,
+    attempts_past_largest: &mut u64,
+    notifier: &N,
+) {
+    let mut state = state.lock();
+    match *target.lock() {
+        RemoteTarget::Address(_) => state.retry_failed(),
+        RemoteTarget::Device { .. } => {
+            *attempts_past_largest = match *state {
+                RemoteAttachState::Reconnecting {
+                    attempt: u8::MAX, ..
+                } => *attempts_past_largest + 1,
+                _ => 0,
+            };
+            notifier.attempts_past_largest(*attempts_past_largest);
+            state.device_retry_failed();
+        }
+    }
+    drop(state);
     notifier.redraw();
 }
 
@@ -1972,24 +2986,34 @@ fn publish_state<N: ConnectionNotifier>(
     notifier.redraw();
 }
 
+enum Wanted {
+    Retry,
+    Takeover,
+}
+
 fn wait_for_manual_retry<N: ConnectionNotifier>(
     state: &Arc<Mutex<RemoteAttachState>>,
     command_rx: &Receiver<RemoteCommand>,
     shutdown: &AtomicBool,
     notifier: &N,
-) -> bool {
+) -> Option<Wanted> {
     loop {
         if shutdown.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         match command_rx.recv() {
             Ok(RemoteCommand::ManualRetry) => {
                 if state.lock().manual_retry() {
                     notifier.redraw();
-                    return true;
+                    return Some(Wanted::Retry);
                 }
             }
-            Ok(RemoteCommand::Shutdown) | Err(_) => return false,
+            Ok(RemoteCommand::TakeOver) => {
+                *state.lock() = RemoteAttachState::disconnected();
+                notifier.redraw();
+                return Some(Wanted::Takeover);
+            }
+            Ok(RemoteCommand::Shutdown) | Err(_) => return None,
             Ok(RemoteCommand::Input { .. } | RemoteCommand::Resize { .. }) => {}
         }
     }
@@ -2005,7 +3029,8 @@ fn discard_inactive_commands(command_rx: &Receiver<RemoteCommand>, shutdown: &At
             Ok(
                 RemoteCommand::Input { .. }
                 | RemoteCommand::Resize { .. }
-                | RemoteCommand::ManualRetry,
+                | RemoteCommand::ManualRetry
+                | RemoteCommand::TakeOver,
             ) => {}
             Err(TryRecvError::Empty) => return shutdown.load(Ordering::Acquire),
             Err(TryRecvError::Disconnected) => return true,
@@ -2043,6 +3068,10 @@ mod tests {
             .unwrap_or_else(|_| panic!("test input is far under the byte cap"))
     }
 
+    fn sleeper() -> Arc<Waker> {
+        Arc::new(wake_pair().unwrap().0)
+    }
+
     #[derive(Default)]
     struct FakeAttach {
         seed: Vec<u8>,
@@ -2050,6 +3079,7 @@ mod tests {
         poll_timeout: Option<Duration>,
         raw: VecDeque<Vec<u8>>,
         fail_poll: bool,
+        is_taken_over: bool,
         closed: bool,
         events: Option<Arc<Mutex<Vec<&'static str>>>>,
         ping_count: usize,
@@ -2069,15 +3099,20 @@ mod tests {
         }
 
         fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure> {
+            if self.is_taken_over {
+                return Err(TransportFailure);
+            }
             self.sent.push(bytes.to_vec());
             Ok(())
         }
 
-        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
             if let Some(bytes) = self.raw.pop_front() {
                 Ok(Some(bytes))
+            } else if self.is_taken_over {
+                Err(AttachFailure::TakenOver)
             } else if self.fail_poll {
-                Err(TransportFailure)
+                Err(AttachFailure::Transport)
             } else {
                 Ok(None)
             }
@@ -2156,8 +3191,8 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
-            self.attach.take().ok_or(TransportFailure)
+        ) -> Result<Self::Attach, AttachFailure> {
+            self.attach.take().ok_or(AttachFailure::Transport)
         }
 
         fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure> {
@@ -2165,7 +3200,7 @@ mod tests {
             Ok(())
         }
 
-        fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
             self.resizes.push((pane_id, size));
             Ok(())
         }
@@ -2298,19 +3333,19 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
-            self.attach.take().ok_or(TransportFailure)
+        ) -> Result<Self::Attach, AttachFailure> {
+            self.attach.take().ok_or(AttachFailure::Transport)
         }
 
         fn detach(&mut self, _pane_id: u64) -> Result<(), TransportFailure> {
             Ok(())
         }
 
-        fn resize_pane(&mut self, _pane_id: u64, size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, _pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
             self.resizes.lock().push(size);
             self.resize_calls += 1;
             if self.fail_followup_resize && self.resize_calls > 1 {
-                Err(TransportFailure)
+                Err(AttachFailure::Transport)
             } else {
                 Ok(())
             }
@@ -2335,7 +3370,7 @@ mod tests {
             Ok(())
         }
 
-        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
             Ok(None)
         }
 
@@ -2454,7 +3489,7 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
+        ) -> Result<Self::Attach, AttachFailure> {
             self.events.lock().push("raw_open");
             Ok(ConnectedRecordingAttach {
                 events: Arc::clone(&self.events),
@@ -2467,7 +3502,7 @@ mod tests {
             Ok(())
         }
 
-        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), AttachFailure> {
             self.events.lock().push("resize");
             Ok(())
         }
@@ -2491,9 +3526,9 @@ mod tests {
             Ok(())
         }
 
-        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
             if self.disconnect_on_poll {
-                Err(TransportFailure)
+                Err(AttachFailure::Transport)
             } else {
                 Ok(None)
             }
@@ -2706,7 +3741,9 @@ mod tests {
                     state.retry_failed();
                 }
                 RemoteAttachState::Detached => break,
-                RemoteAttachState::Connected => panic!("failure path became connected"),
+                RemoteAttachState::Connected | RemoteAttachState::Held(_) => {
+                    panic!("failure path became {state:?}")
+                }
             }
         }
 
@@ -2757,6 +3794,7 @@ mod tests {
             endpoint: "server.local:61771".to_string(),
             pane_id: 7,
             cached_title: Some("editor".to_string()),
+            server_instance: None,
         };
         assert_eq!(
             tab_title(&identity, &RemoteAttachState::Connected, "vim"),
@@ -3070,6 +4108,7 @@ mod tests {
 
     #[test]
     fn resize_failure_after_seed_advances_the_current_retry_attempt() {
+        let patience = CLOSE_REASON_TIMEOUT * 30;
         let resizes = Arc::new(Mutex::new(Vec::new()));
         let (seed_started_tx, seed_started_rx) = crossbeam_channel::bounded(1);
         let (seed_release_tx, seed_release_rx) = crossbeam_channel::bounded(1);
@@ -3094,13 +4133,13 @@ mod tests {
 
         for size in [GridSize::new(100, 30), GridSize::new(101, 31)] {
             seed_started_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(patience)
                 .expect("seed application did not start");
             assert!(handle.resize(size));
             seed_release_tx.send(()).unwrap();
         }
         seed_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(patience)
             .expect("the second retry did not start");
 
         assert_eq!(
@@ -3304,15 +4343,15 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
-            Err(TransportFailure)
+        ) -> Result<Self::Attach, AttachFailure> {
+            Err(AttachFailure::Transport)
         }
 
         fn detach(&mut self, _pane_id: u64) -> Result<(), TransportFailure> {
             Ok(())
         }
 
-        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), AttachFailure> {
             Ok(())
         }
 
@@ -3393,6 +4432,8 @@ mod tests {
                 generation,
                 generation_guard,
                 requested_generation,
+                Arc::default(),
+                StyledHistory::unused(),
                 worker_shutdown,
                 wake_rx,
                 worker_cache,
@@ -3463,6 +4504,8 @@ mod tests {
                 Arc::new(AtomicU64::new(3)),
                 Arc::new(Mutex::new(())),
                 Arc::new(AtomicU64::new(3)),
+                Arc::default(),
+                StyledHistory::unused(),
                 worker_shutdown,
                 wake_rx,
                 worker_cache,
@@ -3552,6 +4595,7 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(1));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -3562,6 +4606,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: Vec::new(),
         };
@@ -3584,6 +4629,7 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(1));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -3594,6 +4640,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: Vec::new(),
         };
@@ -3655,6 +4702,7 @@ mod tests {
         let desired_size = Arc::new(Mutex::new(GridSize::new(80, 24)));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -3665,6 +4713,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: Vec::new(),
         };
@@ -3699,6 +4748,8 @@ mod tests {
                 &shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
+                &StyledHistory::unused(),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),
@@ -3757,6 +4808,8 @@ mod tests {
                 &AtomicBool::new(false),
                 &Arc::new(Mutex::new(None)),
                 &AtomicU64::new(DISCONNECTED_GENERATION),
+                &AtomicU64::new(0),
+                &StyledHistory::unused(),
                 &crossbeam_channel::bounded(1).0,
                 &Mutex::new(resized),
                 GridSize::new(80, 24),
@@ -3764,6 +4817,48 @@ mod tests {
             ConnectedOutcome::Disconnected
         ));
         assert_eq!(*events.lock(), ["resize", "input"]);
+    }
+
+    #[test]
+    fn a_request_refused_after_a_takeover_does_not_hide_the_reason() {
+        let mut attach = FakeAttach {
+            raw: VecDeque::from([b"output before the close".to_vec()]),
+            is_taken_over: true,
+            ..FakeAttach::default()
+        };
+        let size = GridSize::new(80, 24);
+        let (command_tx, command_rx) = crossbeam_channel::bounded(1);
+        command_tx
+            .send(RemoteCommand::Input {
+                generation: 1,
+                size,
+                bytes: test_budgeted(b"typed"),
+            })
+            .unwrap();
+
+        assert!(matches!(
+            run_connected(
+                7,
+                1,
+                &mut FakeControl::default(),
+                &mut attach,
+                &terminal(),
+                &mut noa_vt::Stream::new(),
+                &FakeNotifier::default(),
+                &command_rx,
+                &AtomicU64::new(1),
+                &Mutex::new(()),
+                &AtomicBool::new(false),
+                &Arc::new(Mutex::new(None)),
+                &AtomicU64::new(DISCONNECTED_GENERATION),
+                &AtomicU64::new(0),
+                &StyledHistory::unused(),
+                &crossbeam_channel::bounded(1).0,
+                &Mutex::new(size),
+                size,
+            ),
+            ConnectedOutcome::TakenOver
+        ));
     }
 
     #[test]
@@ -3803,6 +4898,8 @@ mod tests {
                 &shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
+                &StyledHistory::unused(),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),
@@ -3830,6 +4927,7 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -3840,6 +4938,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: vec![join],
         };
@@ -4077,6 +5176,8 @@ mod tests {
                 worker_generation,
                 Arc::new(Mutex::new(())),
                 worker_requested_generation,
+                Arc::default(),
+                StyledHistory::unused(),
                 worker_shutdown,
                 wake_rx,
                 Arc::new(Mutex::new(None)),
@@ -4133,6 +5234,7 @@ mod tests {
             control,
             attach,
             size: established_size,
+            ..
         }) = connection
         else {
             panic!("fake attach connection failed");
@@ -4342,6 +5444,8 @@ mod tests {
                 &thread_shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
+                &StyledHistory::unused(),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),
@@ -4400,6 +5504,8 @@ mod tests {
                 &thread_shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
+                &StyledHistory::unused(),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),

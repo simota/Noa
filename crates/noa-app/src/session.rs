@@ -11,6 +11,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::remote_attach::{RemoteEndpoint, RemotePlace};
+
 /// Current schema version. Version 2 adds per-leaf remote metadata; version 3
 /// adds the per-leaf persisted-scrollback key; version 4 adds floating panes
 /// (`floats` on a leaf, a tab and a window). The reader intentionally
@@ -114,6 +116,7 @@ pub struct RemotePane {
     pub endpoint: String,
     pub pane_id: u64,
     pub cached_title: Option<String>,
+    pub server_instance: Option<String>,
 }
 
 /// Split axis, mirroring `split_tree::SplitOrientation` without depending on it.
@@ -377,6 +380,10 @@ fn serialize_remote(out: &mut String, remote: &RemotePane) {
     push_key(out, "endpoint");
     push_string(out, &remote.endpoint);
     out.push(',');
+    if let Ok(RemotePlace::Device(_)) = RemotePlace::parse(&remote.endpoint) {
+        push_key(out, "device");
+        out.push_str("true,");
+    }
     push_key(out, "pane_id");
     out.push_str(&remote.pane_id.to_string());
     out.push(',');
@@ -384,6 +391,11 @@ fn serialize_remote(out: &mut String, remote: &RemotePane) {
     match &remote.cached_title {
         Some(title) => push_string(out, title),
         None => out.push_str("null"),
+    }
+    if let Some(instance) = &remote.server_instance {
+        out.push(',');
+        push_key(out, "server_instance");
+        push_string(out, instance);
     }
     out.push('}');
 }
@@ -614,20 +626,35 @@ fn parse_resume(value: &json::Value) -> Option<ResumeCommand> {
 
 fn parse_remote(value: &json::Value) -> Option<RemotePane> {
     let object = value.as_object()?;
-    let endpoint = object.field("endpoint")?.as_str()?.trim();
-    if endpoint.is_empty() {
-        return None;
-    }
+    let marked_as_device = match object.field("device") {
+        None | Some(json::Value::Null) => false,
+        Some(marked) => marked.as_bool()?,
+    };
+    let place = parse_remote_place(object.field("endpoint")?.as_str()?, marked_as_device)?;
     let pane_id = object.field("pane_id")?.as_u64()?;
     let cached_title = match object.field("cached_title") {
         None | Some(json::Value::Null) => None,
         Some(title) => Some(title.as_str()?.to_string()),
     };
+    let server_instance = match object.field("server_instance") {
+        None | Some(json::Value::Null) => None,
+        Some(instance) => Some(instance.as_str()?.to_string()),
+    };
     Some(RemotePane {
-        endpoint: endpoint.to_string(),
+        endpoint: place.to_string(),
         pane_id,
         cached_title,
+        server_instance,
     })
+}
+
+fn parse_remote_place(text: &str, marked_as_device: bool) -> Option<RemotePlace> {
+    if !marked_as_device && let Ok(address) = RemoteEndpoint::parse(text.trim()) {
+        return Some(RemotePlace::Address(address));
+    }
+    RemotePlace::parse(text)
+        .ok()
+        .filter(|place| matches!(place, RemotePlace::Device(_)))
 }
 
 /// Rewrite the session at `path` without its resume commands, once they are
@@ -719,6 +746,13 @@ mod json {
         pub fn as_str(&self) -> Option<&str> {
             match self {
                 Value::String(text) => Some(text),
+                _ => None,
+            }
+        }
+
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Value::Bool(value) => Some(*value),
                 _ => None,
             }
         }
@@ -1247,6 +1281,7 @@ mod tests {
                             endpoint: "server.local:61771".to_string(),
                             pane_id: 42,
                             cached_title: Some("remote shell".to_string()),
+                            server_instance: None,
                         }),
                         scrollback: None,
                         floats: Vec::new(),
@@ -1337,6 +1372,99 @@ mod tests {
                 "{{\"version\":2,\"focused_window\":0,\"windows\":[{{\"frame\":null,\"focused_tab\":0,\"tabs\":[{{\"focused_leaf\":0,\"title\":null,\"split\":{{\"type\":\"leaf\",\"cwd\":null,\"remote\":{remote}}}}}]}}]}}"
             );
             assert!(parse(&source).is_none(), "{source}");
+        }
+    }
+
+    fn with_remote(remote: &str) -> String {
+        format!(
+            r#"{{"version":4,"focused_window":0,"windows":[{{"frame":null,"focused_tab":0,
+            "tabs":[{{"focused_leaf":0,"title":null,"split":{{"type":"leaf","cwd":null,
+            "remote":{remote}}}}}]}}]}}"#
+        )
+    }
+
+    fn saved_endpoint(source: &str) -> Option<String> {
+        let remote = parse(source)?.windows[0].tabs[0].split.first_leaf_remote();
+        Some(remote.expect("a remote leaf").endpoint)
+    }
+
+    #[test]
+    fn an_address_saved_before_devices_existed_is_never_read_as_a_device() {
+        let saved_by_older_noa =
+            with_remote(r#"{"endpoint":"device:61771","pane_id":19,"cached_title":null}"#);
+        let state = parse(&saved_by_older_noa).unwrap();
+        let endpoint = saved_endpoint(&saved_by_older_noa).unwrap();
+        let Ok(RemotePlace::Address(address)) = RemotePlace::parse(&endpoint) else {
+            panic!("{endpoint} is not an address");
+        };
+        assert!(address.authority().eq_ignore_ascii_case("device:61771"));
+        assert_eq!(parse(&serialize(&state)), Some(state));
+    }
+
+    #[test]
+    fn a_device_whose_name_is_a_number_stays_a_device_after_saving() {
+        let source = with_remote(
+            r#"{"endpoint":"device:61771","device":true,"pane_id":19,"cached_title":null}"#,
+        );
+        let state = parse(&source).unwrap();
+        for text in [source, serialize(&state)] {
+            let endpoint = saved_endpoint(&text).unwrap();
+            assert_eq!(endpoint, "device:61771");
+            assert!(matches!(
+                RemotePlace::parse(&endpoint),
+                Ok(RemotePlace::Device(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_server_that_listed_a_pane_is_saved_with_it_and_unknown_in_an_older_file() {
+        for (saved, expected) in [(r#","server_instance":"a\"b""#, Some("a\"b")), ("", None)] {
+            let state = parse(&with_remote(&format!(
+                r#"{{"endpoint":"device:home-mini","device":true,"pane_id":19{saved}}}"#
+            )))
+            .unwrap();
+            let remote = state.windows[0].tabs[0].split.first_leaf_remote().unwrap();
+            assert_eq!(remote.server_instance.as_deref(), expected);
+            assert_eq!(parse(&serialize(&state)), Some(state));
+        }
+    }
+
+    #[test]
+    fn a_device_mark_belongs_to_a_valid_device_only() {
+        for remote in [
+            r#"{"endpoint":"server.local:61771","device":true,"pane_id":19}"#,
+            r#"{"endpoint":"device:61771 ","device":true,"pane_id":19}"#,
+            r#"{"endpoint":"device:home-mini","device":"yes","pane_id":19}"#,
+        ] {
+            assert_eq!(parse(&with_remote(remote)), None, "{remote}");
+        }
+    }
+
+    #[test]
+    fn a_saved_remote_place_is_an_address_or_a_device() {
+        let source = |endpoint: &str| {
+            format!(
+                "{{\"version\":2,\"focused_window\":0,\"windows\":[{{\"frame\":null,\"focused_tab\":0,\"tabs\":[{{\"focused_leaf\":0,\"title\":null,\"split\":{{\"type\":\"leaf\",\"cwd\":null,\"remote\":{{\"endpoint\":\"{endpoint}\",\"pane_id\":19,\"cached_title\":null}}}}}}]}}]}}"
+            )
+        };
+        for endpoint in ["server.local:61771", "device:home-mini"] {
+            let state = parse(&source(endpoint)).unwrap();
+            let remote = state.windows[0].tabs[0].split.first_leaf_remote().unwrap();
+            assert_eq!(remote.endpoint, endpoint);
+            assert_eq!(remote.pane_id, 19);
+            assert_eq!(parse(&serialize(&state)), Some(state));
+        }
+        for endpoint in [
+            "device:",
+            "device:Home",
+            "device:a/b",
+            "device:home-mini ",
+            " device:home-mini",
+            "home-mini",
+            "a b:1",
+        ] {
+            assert_eq!(parse(&source(endpoint)), None, "{endpoint}");
         }
     }
 

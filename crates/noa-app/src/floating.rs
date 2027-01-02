@@ -94,6 +94,17 @@ impl Float {
     pub const fn is_stowed(&self) -> bool {
         self.stowed
     }
+
+    pub fn shown_origin(&self) -> (f64, f64) {
+        let fit = |origin: f64, size: f64| origin.min(1.0 - size).max(0.0);
+        let strip_was_moved = self.state == FloatState::Collapsed && self.moved_while_collapsed;
+        let top = if strip_was_moved {
+            self.origin.1
+        } else {
+            fit(self.origin.1, self.size.1)
+        };
+        (fit(self.origin.0, self.size.0), top)
+    }
 }
 
 /// Cell metrics plus the grid padding a pane's content area carries.
@@ -247,6 +258,14 @@ impl FloatRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostFloat {
+    pub id: PaneId,
+    pub origin: (f64, f64),
+    pub size: (f64, f64),
+    pub state: FloatState,
+}
+
 /// One tab's floats, in creation order.
 #[derive(Clone, Debug, Default)]
 pub struct FloatSet {
@@ -255,6 +274,7 @@ pub struct FloatSet {
     /// the ones the accessibility tree lists as terminals, read there
     /// without placing every float again on each event-loop pass.
     laid_out: Vec<PaneId>,
+    follows_a_host: bool,
 }
 
 /// Source of every float's creation, stacking and focus stamps. One clock
@@ -367,6 +387,39 @@ impl FloatSet {
         self.floats.is_empty()
     }
 
+    pub fn follow_host(&mut self, host: &[HostFloat]) {
+        self.follows_a_host = true;
+        let known = std::mem::take(&mut self.floats);
+        self.floats = host
+            .iter()
+            .map(|float| {
+                let known = known.iter().find(|known| known.id == float.id);
+                let (z, seq, focus_stamp) = known.map_or_else(
+                    || (tick(), tick(), 0),
+                    |known| (known.z, known.seq, known.focus_stamp),
+                );
+                let fills_the_tab = float.origin == (0.0, 0.0) && float.size == (1.0, 1.0);
+                Float {
+                    id: float.id,
+                    anchor: FloatAnchor::Tab,
+                    origin: float.origin,
+                    size: float.size,
+                    state: match float.state {
+                        FloatState::Maximized if !fills_the_tab => FloatState::Normal,
+                        state => state,
+                    },
+                    maximized_before_collapse: false,
+                    moved_while_collapsed: float.state == FloatState::Collapsed,
+                    stowed: false,
+                    handed_back: false,
+                    z,
+                    seq,
+                    focus_stamp,
+                }
+            })
+            .collect();
+    }
+
     pub fn contains(&self, id: PaneId) -> bool {
         self.floats.iter().any(|float| float.id == id)
     }
@@ -377,6 +430,13 @@ impl FloatSet {
 
     fn get_mut(&mut self, id: PaneId) -> Option<&mut Float> {
         self.floats.iter_mut().find(|float| float.id == id)
+    }
+
+    fn arranged_here(&mut self, id: PaneId) -> Option<&mut Float> {
+        if self.follows_a_host {
+            return None;
+        }
+        self.get_mut(id)
     }
 
     pub fn floats(&self) -> &[Float] {
@@ -777,7 +837,7 @@ impl FloatSet {
     /// REQ-009. Returns the new state. Opening a stowed worker collapses
     /// the others open on its board (agent-orchestration D10).
     pub fn toggle_collapse(&mut self, id: PaneId) -> Option<FloatState> {
-        let float = self.get_mut(id)?;
+        let float = self.arranged_here(id)?;
         float.state = match float.state {
             FloatState::Collapsed if float.maximized_before_collapse => FloatState::Maximized,
             FloatState::Collapsed => FloatState::Normal,
@@ -796,7 +856,7 @@ impl FloatSet {
 
     /// REQ-010. A collapsed float ignores it.
     pub fn toggle_maximize(&mut self, id: PaneId) -> Option<FloatState> {
-        let float = self.get_mut(id)?;
+        let float = self.arranged_here(id)?;
         float.state = match float.state {
             FloatState::Normal => FloatState::Maximized,
             FloatState::Maximized => FloatState::Normal,

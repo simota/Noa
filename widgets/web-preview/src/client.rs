@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bridge;
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_CLIENT_JSON, MAX_HOST_JSON, PROTOCOL_VERSION};
 use crate::link::{HostLink, LinkEvent};
@@ -22,6 +23,7 @@ use crate::wire::{self, ClientMessage, Event, Reply, Request, ServerMessage};
 const HOST_PROGRAM: &str = "web-preview-control";
 const CONNECT_LIMIT: Duration = Duration::from_secs(2);
 const START_LIMIT: Duration = Duration::from_secs(10);
+const FAR_LIMIT: Duration = Duration::from_secs(20);
 const START_POLL: Duration = Duration::from_millis(50);
 const LOST: &str = "プレビューのサービスとの接続が切れました";
 
@@ -34,6 +36,7 @@ fn request_message(id: u64, request: &Request) -> ClientMessage {
         id,
         protocol_version: PROTOCOL_VERSION,
         request: request.clone(),
+        comes_back_after_a_cut: false,
     }
 }
 
@@ -61,6 +64,7 @@ fn send(stream: &UnixStream, message: &ClientMessage) -> Result<()> {
 pub struct Client {
     stream: UnixStream,
     last_id: u64,
+    comes_back_after_a_cut: bool,
 }
 
 impl Client {
@@ -95,7 +99,11 @@ impl Client {
                 "プレビューのサービスが別のユーザーのものです。接続しません",
             ));
         }
-        Ok(Some(Client { stream, last_id: 0 }))
+        Ok(Some(Client {
+            stream,
+            last_id: 0,
+            comes_back_after_a_cut: false,
+        }))
     }
 
     pub fn connect_or_start(identity: &Path) -> Result<Client> {
@@ -110,6 +118,21 @@ impl Client {
             .with_file_name(HOST_PROGRAM);
         let deadline = deadline.min(Instant::now() + START_LIMIT);
         Self::connect_or_start_at(&socket, identity, &program, deadline)
+    }
+
+    fn connect_far(socket: &Path, deadline: Instant) -> Result<Client> {
+        let mut client = Self::connect_at(socket, deadline)?
+            .ok_or_else(|| unavailable(format!("接続口が開いていません: {}", socket.display())))?;
+        bridge::read_greeting(&mut ReadBefore {
+            stream: &client.stream,
+            deadline: Some(deadline),
+        })?;
+        client.comes_back_after_a_cut = true;
+        Ok(client)
+    }
+
+    pub(crate) fn into_stream(self) -> UnixStream {
+        self.stream
     }
 
     fn connect_or_start_at(
@@ -279,6 +302,11 @@ impl Link {
         Self::over(Box::new(move || Client::connect_or_start(&identity)), wake)
     }
 
+    pub fn far(socket: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Link {
+        let connect = move || Client::connect_far(&socket, Instant::now() + FAR_LIMIT);
+        Self::over(Box::new(connect), wake)
+    }
+
     fn over(connect: Connect, wake: Arc<dyn Fn() + Send + Sync>) -> Link {
         let (orders, taken) = mpsc::channel();
         let events = Arc::new(Events {
@@ -418,9 +446,16 @@ impl Worker {
     }
 
     fn attach(&mut self) -> Result<()> {
-        let stream = Arc::new((self.connect)()?.stream);
+        let client = (self.connect)()?;
+        let stream = Arc::new(client.stream);
         let attach = next_id(&self.last_id);
-        send(&stream, &request_message(attach, &Request::Attach))?;
+        let message = ClientMessage::Request {
+            id: attach,
+            protocol_version: PROTOCOL_VERSION,
+            request: Request::Attach,
+            comes_back_after_a_cut: client.comes_back_after_a_cut,
+        };
+        send(&stream, &message)?;
         self.connections += 1;
         self.stream = Some(stream.clone());
         self.events.put(LinkEvent::Connected);
@@ -500,6 +535,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
@@ -844,7 +880,11 @@ mod tests {
         let connect = Box::new(move || {
             let (stream, host) = UnixStream::pair().unwrap();
             hosts.send(host).unwrap();
-            Ok(Client { stream, last_id: 0 })
+            Ok(Client {
+                stream,
+                last_id: 0,
+                comes_back_after_a_cut: false,
+            })
         });
         (connect, connected)
     }
@@ -888,7 +928,11 @@ mod tests {
         let refused = || Err(unavailable("no host is running"));
         let hangs_up_before_the_attach = || {
             let (stream, _) = UnixStream::pair().unwrap();
-            Ok(Client { stream, last_id: 0 })
+            Ok(Client {
+                stream,
+                last_id: 0,
+                comes_back_after_a_cut: false,
+            })
         };
         for fail in [
             refused as fn() -> Result<Client>,
@@ -1004,5 +1048,229 @@ mod tests {
         assert_eq!(shown(10, 1), 1);
         link.events.put(LinkEvent::Connected);
         assert_eq!(shown(1, 3), 3);
+    }
+
+    struct Relay {
+        socket: PathBuf,
+        lines: Arc<Mutex<Vec<UnixStream>>>,
+    }
+
+    impl Relay {
+        fn to(place: &Place) -> Self {
+            let (service, client) = (place.socket.clone(), place.connect());
+            let client = Mutex::new(client);
+            Self::answering(place, move |stream: UnixStream| {
+                let connected = (client.lock().unwrap())();
+                let identity = service.parent().unwrap().to_owned();
+                let ends = [(); 2].map(|()| OwnedFd::from(stream.try_clone().unwrap()).into());
+                let [input, output] = ends;
+                let connected = connected.map(|client| (identity, client.into_stream()));
+                thread::spawn(move || {
+                    bridge::join(connected, input, output);
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            })
+        }
+
+        fn answering(place: &Place, answer: impl Fn(UnixStream) + Send + 'static) -> Self {
+            let socket = place.socket.with_file_name("far.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let lines: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+            let accepted = lines.clone();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let stream = stream.unwrap();
+                    accepted.lock().unwrap().push(stream.try_clone().unwrap());
+                    answer(stream);
+                }
+            });
+            Self { socket, lines }
+        }
+
+        fn watch(&self) -> Watched {
+            let socket = self.socket.clone();
+            Watched::over(Box::new(move || {
+                Client::connect_far(&socket, Instant::now() + LONG)
+            }))
+        }
+
+        fn cut(&self) {
+            for line in self.lines.lock().unwrap().drain(..) {
+                let _ = line.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    #[test]
+    fn a_far_link_speaks_the_protocol_and_is_made_again_once_after_a_cut() {
+        let place = Place::new();
+        let session = attached();
+        let _server = place.serve(&session);
+        let relay = Relay::to(&place);
+        let mut watched = relay.watch();
+        for _ in 0..2 {
+            watched.expect_a_session();
+            let id = watched.link.request(Request::Unfreeze);
+            let reply = LinkEvent::Reply {
+                id,
+                result: Ok(Reply::Done),
+            };
+            assert_eq!(watched.next(), reply);
+            relay.cut();
+            assert_eq!(watched.expect_a_loss(), LOST);
+        }
+        watched.link.reconnect();
+        watched.expect_a_session();
+    }
+
+    #[test]
+    fn only_a_far_window_is_expected_to_come_back() {
+        let place = Place::new();
+        let session = attached();
+        let _server = place.serve(&session);
+        for (is_far, expected) in [(false, 0), (true, 1)] {
+            let mut watched = match is_far {
+                true => Relay::to(&place).watch(),
+                false => Watched::over(place.connect()),
+            };
+            watched.expect_a_session();
+            drop(watched);
+            eventually(|| session.watchers().is_empty());
+            assert_eq!(session.expected_to_come_back(), expected);
+        }
+    }
+
+    #[test]
+    fn a_service_from_before_the_mark_still_gets_the_attach_first() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Before {
+            Request { id: u64, request: Request },
+        }
+        let place = Place::new();
+        let service = UnixListener::bind(&place.socket).unwrap();
+        let mut watched = Relay::to(&place).watch();
+        let (mut stream, _) = service.accept().unwrap();
+        let first = wire::read_message(&mut stream, MAX_CLIENT_JSON);
+        let Ok(Some((Before::Request { id, request }, _))) = first else {
+            panic!("the first message is none of an older version");
+        };
+        assert_eq!(request, Request::Attach);
+        let result = Ok(Reply::Session(Box::new(session_view())));
+        wire::write_message(&mut stream, &ServerMessage::Reply { id, result }, &[]).unwrap();
+        watched.expect_a_session();
+    }
+
+    fn seqs_that_arrive_while_none_is_taken(
+        watched: &mut Watched,
+        session: &FakeSession,
+    ) -> Vec<u64> {
+        const MADE: u64 = 40;
+        watched.expect_a_session();
+        eventually(|| session.watchers().len() == 1);
+        let outbox = session.watchers().remove(0);
+        let mut arrived = Vec::new();
+        for round in 0..3 {
+            for seq in round * MADE + 1..=(round + 1) * MADE {
+                let meta = FrameMeta {
+                    seq,
+                    format: ImageFormat::Jpeg,
+                    css_width: 390.0,
+                    css_height: 844.0,
+                    frozen: None,
+                    live: 1,
+                };
+                outbox.put_frame(meta, Arc::new(vec![seq as u8; 300_000]));
+                if seq == round * MADE + 1 && round == 0 {
+                    let LinkEvent::Frame(meta, _) = watched.next() else {
+                        panic!("no frame");
+                    };
+                    arrived.push(meta.seq);
+                }
+            }
+            let id = watched.link.request(Request::Status);
+            match watched.next() {
+                LinkEvent::Reply { id: answered, .. } => assert_eq!(answered, id),
+                other => panic!("another frame came before the last was taken: {other:?}"),
+            }
+            watched.link.frame_taken(*arrived.last().unwrap());
+            match watched.next() {
+                LinkEvent::Frame(meta, bytes) => {
+                    assert!(bytes == vec![meta.seq as u8; 300_000]);
+                    arrived.push(meta.seq);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        arrived
+    }
+
+    #[test]
+    fn no_more_frames_are_under_way_over_the_bridge_than_locally() {
+        let arrive = |is_far: bool| {
+            let place = Place::new();
+            let session = attached();
+            let _server = place.serve(&session);
+            let mut watched = match is_far {
+                true => Relay::to(&place).watch(),
+                false => Watched::over(place.connect()),
+            };
+            seqs_that_arrive_while_none_is_taken(&mut watched, &session)
+        };
+        let newest_of_each_round = [1, 40, 80, 120];
+        assert_eq!(arrive(false), newest_of_each_round);
+        assert_eq!(arrive(true), newest_of_each_round);
+    }
+
+    #[test]
+    fn what_keeps_the_other_mac_from_connecting_is_told_as_it_is_and_can_be_tried_again() {
+        let place = Place::new();
+        let relay = Relay::to(&place);
+        let mut watched = relay.watch();
+        for _ in ["the first attempt", "the one made by itself"] {
+            assert_eq!(watched.expect_a_loss(), "no host is running");
+        }
+        let session = attached();
+        let _server = place.serve(&session);
+        watched.link.reconnect();
+        watched.expect_a_session();
+    }
+
+    #[test]
+    fn a_service_that_cannot_start_is_told_over_the_bridge() {
+        let place = Place::new();
+        let sentence = place.start("exit 9", LONG).err().unwrap().message;
+        let program = place.program("exit 9");
+        let service = place.socket.clone();
+        let relay = Relay::answering(&place, move |stream| {
+            let deadline = Instant::now() + LONG;
+            let started =
+                Client::connect_or_start_at(&service, Path::new("/a repo"), &program, deadline);
+            let started = started.map(|client| ("/a repo".into(), client.into_stream()));
+            let ends = [(); 2].map(|()| OwnedFd::from(stream.try_clone().unwrap()).into());
+            let [input, output] = ends;
+            bridge::join(started, input, output);
+        });
+        assert_eq!(relay.watch().expect_a_loss(), sentence);
+    }
+
+    #[test]
+    fn a_far_window_does_not_wait_for_a_silent_other_mac_and_gives_it_up_in_time() {
+        let place = Place::new();
+        let relay = Relay::answering(&place, |_| {});
+        let silent = Client::connect_far(&relay.socket, Instant::now() + SOON);
+        assert_eq!(silent.err().unwrap().code, ErrorCode::Unavailable);
+        let link = Link::far(relay.socket.clone(), Arc::new(|| {}));
+        link.request(Request::Status);
+        assert!(link.poll().is_empty());
+    }
+
+    #[test]
+    fn a_far_link_without_its_socket_starts_nothing() {
+        let place = Place::new();
+        let absent = place.socket.with_file_name("absent.sock");
+        let error = Client::connect_far(&absent, Instant::now() + LONG);
+        assert_eq!(error.err().unwrap().code, ErrorCode::Unavailable);
+        assert!(!absent.exists() && !place.socket.exists());
     }
 }

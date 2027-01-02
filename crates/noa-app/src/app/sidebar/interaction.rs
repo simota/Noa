@@ -125,6 +125,9 @@ impl App {
     /// failure is surfaced (not silently swallowed) so a dead `+` click leaves
     /// a trace instead of looking like a no-op.
     pub(super) fn open_tab_from_sidebar(&mut self, event_loop: &ActiveEventLoop) {
+        if self.route_in_mirror(AppCommand::NewTab) {
+            return;
+        }
         if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
             log::warn!("sidebar +: failed to spawn new tab: {err:#}");
         }
@@ -216,14 +219,17 @@ impl App {
     /// retyping.
     fn start_sidebar_rename(&mut self, window_id: WindowId, card: SessionCardId) {
         let tab_title = self.tab_title_override_for_card(&card);
-        let buffer = self
-            .session_store
-            .get(&card)
-            .map(|c| match (&c.name_override, tab_title) {
-                (None, Some(title)) => title,
-                _ => c.display_name().to_string(),
-            })
-            .unwrap_or_default();
+        let buffer = match self.title_on_the_host(WindowId::from(card.window_id.0)) {
+            Some(title) => title,
+            None => self
+                .session_store
+                .get(&card)
+                .map(|c| match (&c.name_override, tab_title) {
+                    (None, Some(title)) => title,
+                    _ => c.display_name().to_string(),
+                })
+                .unwrap_or_default(),
+        };
         self.sidebar_rename = Some(SidebarRenameSession {
             window_id,
             card,
@@ -247,10 +253,14 @@ impl App {
                 let Some(session) = self.sidebar_rename.take() else {
                     return;
                 };
-                self.session_store.apply(SessionDelta::Rename {
-                    id: session.card,
-                    name: committed_rename_name(&session.buffer),
-                });
+                let name = committed_rename_name(&session.buffer);
+                let tab = WindowId::from(session.card.window_id.0);
+                if !self.set_title_on_host(tab, &name) {
+                    self.session_store.apply(SessionDelta::Rename {
+                        id: session.card,
+                        name,
+                    });
+                }
                 self.request_sidebar_redraw();
             }
             Key::Named(NamedKey::Backspace) => {
@@ -373,7 +383,8 @@ impl App {
             .filter_map(|id| {
                 let card = self.session_store.get(&id)?;
                 let tab_title = self.tab_title_override_for_card(&id);
-                let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
+                let home = self.home_of_card(&id, home.as_deref());
+                let lines = card_lines(card, now, home, tab_title.as_deref());
                 Some(crate::command_palette::PaletteSession {
                     card: id,
                     title: palette_session_title(card, &lines),

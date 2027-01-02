@@ -2,7 +2,7 @@
 //! can't be shared behind an `Arc` with the main thread), reads `PtyEvent`s,
 //! feeds bytes into the shared `Terminal` through one long-lived
 //! `noa_vt::Stream`, drains any reply bytes the terminal queued back out to
-//! the pty, and pokes the winit event loop to redraw. Resize, input, and
+//! the pty, and pokes the winit event loop to redraw. Input and
 //! explicit IPC viewport-refresh requests come in from the main thread over
 //! crossbeam channels.
 
@@ -13,13 +13,11 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use noa_core::GridSize;
 use noa_grid::Terminal;
 use noa_pty::{Pty, PtyWriter};
-use winit::event_loop::EventLoopProxy;
 
 use crate::auto_approve::AutoApproveState;
-use crate::events::UserEvent;
+use crate::events::{EventPort, UserEvent};
 use crate::session_store::{SessionCardId, SessionDelta, SessionWindowId};
 use crate::split_tree::PaneId;
 
@@ -30,6 +28,7 @@ use super::feed::{
     PtyDrainTerminalEvent, capture_pty_bytes, drain_queued_pty_data, exit_code_after_read_error,
     feed_terminal_batch, open_pty_capture,
 };
+use super::inbox::{Inbox, Sleep};
 use super::input_queue::{EchoStampedInput, QueuedPtyInput};
 use super::ipc_tap::{IpcOutputTap, flush_pending_ipc_output, force_ipc_output_refresh};
 use super::overview::{OverviewPublish, flush_pending_overview_publish};
@@ -240,7 +239,10 @@ impl IoThreadHandle {
 
 fn write_pty_bytes(writer: &PtyWriter, bytes: &[u8]) {
     if crate::app::ime_trace_enabled() {
-        eprintln!("[ime-trace] io write: {:?}", String::from_utf8_lossy(bytes));
+        eprintln!(
+            "[ime-trace] io write: {}",
+            crate::app::ime_trace_text(bytes)
+        );
     }
     if let Err(err) = writer.write(bytes).and_then(|_| writer.flush()) {
         log::warn!("failed to write bytes to pty: {err}");
@@ -253,9 +255,8 @@ fn write_pty_bytes(writer: &PtyWriter, bytes: &[u8]) {
 pub fn spawn(
     pty: Pty,
     terminal: Arc<Mutex<Terminal>>,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: impl EventPort,
     target: IoThreadTarget,
-    resize_rx: Receiver<GridSize>,
     input_rx: Receiver<QueuedPtyInput>,
     auto_approve_feedback_rx: Receiver<AutoApproveFeedback>,
     input_echo_seq: Arc<AtomicU64>,
@@ -271,6 +272,7 @@ pub fn spawn(
     let (ipc_output_refresh_tx, ipc_output_refresh_rx) = crossbeam_channel::bounded(1);
     let (reply_flush_tx, reply_flush_rx) = crossbeam_channel::bounded::<()>(1);
     let (auto_approve_rescan_tx, auto_approve_rescan_rx) = crossbeam_channel::bounded::<()>(1);
+    raw_attach.control_read_ahead_of(&pty);
     let join = std::thread::spawn(move || {
         let writer = pty.writer();
         let mut stream = noa_vt::Stream::with_shared_parser(raw_attach.parser());
@@ -340,35 +342,39 @@ pub fn spawn(
         // per-read chunk size) means every park below stays a plain block,
         // exactly as before the spin existed.
         let mut spin_traffic = SpinTraffic::default();
-        // One reusable eight-op `Select` for every park below, built once:
+        // One reusable seven-op `Select` for every park below, built once:
         // during a reader-bottlenecked flood this thread parks once per pty
         // sliver (tens of thousands of times per second), and re-registering
-        // all eight channels per park was measurable overhead. `ready`/
-        // `ready_timeout` only report readiness — the fast-path `try_recv`s
-        // at the top of the loop complete the actual operations — so the
-        // registration list never needs to change between parks.
-        let mut sel = crossbeam_channel::Select::new();
-        sel.recv(&shutdown_rx);
-        sel.recv(&ipc_output_refresh_rx);
-        sel.recv(&reply_flush_rx);
-        sel.recv(pty.event_rx());
-        sel.recv(&resize_rx);
-        sel.recv(&input_rx);
-        sel.recv(&auto_approve_feedback_rx);
-        sel.recv(&auto_approve_rescan_rx);
+        // all seven channels per park was measurable overhead.
+        let shutdown_inbox = Inbox::new(&shutdown_rx);
+        let ipc_output_refresh_inbox = Inbox::new(&ipc_output_refresh_rx);
+        let reply_flush_inbox = Inbox::new(&reply_flush_rx);
+        let pty_inbox = Inbox::new(pty.event_rx());
+        let input_inbox = Inbox::new(&input_rx);
+        let auto_approve_feedback_inbox = Inbox::new(&auto_approve_feedback_rx);
+        let auto_approve_rescan_inbox = Inbox::new(&auto_approve_rescan_rx);
+        let mut sleep = Sleep::new([
+            &shutdown_inbox,
+            &ipc_output_refresh_inbox,
+            &reply_flush_inbox,
+            &pty_inbox,
+            &input_inbox,
+            &auto_approve_feedback_inbox,
+            &auto_approve_rescan_inbox,
+        ]);
         loop {
             // Fast path: poll every channel with `try_recv` before falling
             // back to a blocking `Select`. During sustained output the pty
             // channel is almost always ready — while the control channels
             // are still polled every iteration, so a flood can't starve
-            // shutdown, resize, or user input (^C must reach the shell
+            // shutdown or user input (^C must reach the shell
             // mid-flood).
-            match shutdown_rx.try_recv() {
+            match shutdown_inbox.try_recv() {
                 Ok(()) | Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
             let mut did_work = false;
-            match ipc_output_refresh_rx.try_recv() {
+            match ipc_output_refresh_inbox.try_recv() {
                 Ok(()) => {
                     force_ipc_output_refresh(
                         &terminal,
@@ -382,7 +388,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
-            match reply_flush_rx.try_recv() {
+            match reply_flush_inbox.try_recv() {
                 Ok(()) => {
                     let replies = terminal.lock().take_pending_writes();
                     if !replies.is_empty() {
@@ -393,21 +399,16 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
-            match resize_rx.try_recv() {
-                Ok(size) => {
-                    let _ = pty.resize(size);
-                    did_work = true;
-                }
-                Err(TryRecvError::Disconnected) => break, // main thread / App dropped
-                Err(TryRecvError::Empty) => {}
-            }
-            match input_rx.try_recv() {
+            match input_inbox.try_recv() {
                 Ok(bytes) => {
                     if crate::app::ime_trace_enabled() {
-                        eprintln!(
-                            "[ime-trace] io write: {:?}",
-                            String::from_utf8_lossy(bytes.as_ref())
-                        );
+                        if bytes.is_revocable() {
+                            let len = bytes.as_ref().len();
+                            eprintln!("[ime-trace] io write: {len} bytes of an attach");
+                        } else {
+                            let text = crate::app::ime_trace_text(bytes.as_ref());
+                            eprintln!("[ime-trace] io write: {text}");
+                        }
                     }
                     // Stamped so the echo generation advances at the real
                     // PTY write, not at queue time (see `EchoStampedInput`).
@@ -420,7 +421,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break, // main thread / App dropped
                 Err(TryRecvError::Empty) => {}
             }
-            match auto_approve_feedback_rx.try_recv() {
+            match auto_approve_feedback_inbox.try_recv() {
                 Ok(feedback) => {
                     auto_approve_state.apply_feedback(
                         feedback.signature,
@@ -438,7 +439,7 @@ pub fn spawn(
             // Polled after `auto_approve_feedback_rx` so a tight breaker-off
             // -> re-enable sequence applies the consumed feedback before
             // scanning the still-visible prompt.
-            match auto_approve_rescan_rx.try_recv() {
+            match auto_approve_rescan_inbox.try_recv() {
                 Ok(()) => {
                     if let Some(candidate) = rescan_auto_approve_at(
                         &terminal,
@@ -462,7 +463,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
-            match pty.event_rx().try_recv() {
+            match pty_inbox.try_recv() {
                 Ok(noa_pty::PtyEvent::Data(bytes)) => {
                     did_work = true;
                     let mut drained = Vec::new();
@@ -844,7 +845,6 @@ pub fn spawn(
                 while Instant::now() < spin_deadline {
                     if !pty.event_rx().is_empty()
                         || !input_rx.is_empty()
-                        || !resize_rx.is_empty()
                         || !shutdown_rx.is_empty()
                         || !ipc_output_refresh_rx.is_empty()
                         || !reply_flush_rx.is_empty()
@@ -864,10 +864,7 @@ pub fn spawn(
             // Wake at whichever owed deadline comes first: an overview
             // trailing flush (Fix B defect 1), an IPC output trailing flush
             // (R-1), a withheld redraw, or an
-            // auto-approve stability rescan. `ready`/`ready_timeout` report
-            // readiness without receiving; the fast-path drains above
-            // complete the operation on the next iteration (a spurious
-            // wake-up just loops back here).
+            // auto-approve stability rescan.
             let next_deadline = [
                 publish_pending_at,
                 redraw_deadline,
@@ -877,14 +874,7 @@ pub fn spawn(
             .into_iter()
             .flatten()
             .min();
-            match next_deadline {
-                Some(deadline) => {
-                    let _ = sel.ready_timeout(deadline.saturating_duration_since(Instant::now()));
-                }
-                None => {
-                    let _ = sel.ready();
-                }
-            }
+            sleep.until_a_message_or(next_deadline);
         }
     });
     IoThreadHandle {

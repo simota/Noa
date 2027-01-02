@@ -57,7 +57,7 @@ To make ⌘↑ / ⌘↓ scroll to the top / bottom as in Ghostty 1.3, set
 | Window | `window.new`, `window.close`, `fullscreen.toggle` |
 | Split | `split.new-left`, `split.new-right`, `split.new-up`, `split.new-down`, `split.focus-left`, `split.focus-right`, `split.focus-up`, `split.focus-down`, `split.resize-left`, `split.resize-right`, `split.resize-up`, `split.resize-down`, `split.equalize`, `split.toggle-zoom` |
 | Floating pane | `float.new`, `float.toggle-focus`, `float.focus-next`, `float.focus-previous`, `float.toggle-collapse`, `float.toggle-maximize`, `float.cycle-anchor` (only `float.new` and `float.toggle-focus` have default chords: `cmd+shift+y` / `cmd+shift+i` on macOS, `ctrl+shift+y` / `ctrl+shift+i` elsewhere) |
-| UI | `session-overview.toggle`, `command-palette.toggle`, `quick-terminal.toggle`, `secure-keyboard-entry.toggle`, `background-opacity.toggle` (macOS; Ghostty's `toggle_background_opacity` also works; holds every window opaque until toggled again, and does nothing when `background-opacity` is 1 or the focused window is fullscreen), `sidebar.toggle`, `auto-approve.toggle`, `ember.toggle`, `agent-dashboard.open`, `theme-settings.open` |
+| UI | `session-overview.toggle`, `command-palette.toggle`, `quick-terminal.toggle`, `secure-keyboard-entry.toggle`, `background-opacity.toggle` (macOS; Ghostty's `toggle_background_opacity` also works; holds every window opaque until toggled again, and does nothing when `background-opacity` is 1 or the focused window is fullscreen), `sidebar.toggle`, `auto-approve.toggle`, `ember.toggle`, `agent-dashboard.open`, `remote-devices.open`, `theme-settings.open` |
 | Agent workflows | `session.next-notification`, `session.rename` (opens the inline rename on the current session's sidebar card, showing the sidebar if it is hidden; in a window whose sidebar lists its tabs (`tab-bar-position = sidebar`), opens the Set Tab Title prompt), `approval-panel.show` (macOS; shows the `permission-panel` again after it was closed), `agent.compose-prompt`, `terminal.read-output` |
 
 `tab-overview.toggle` is also accepted as a compatible name for
@@ -190,9 +190,25 @@ Actions with no default keybinding can also be run from the command
 palette / menu. They include Reload Configuration, Clear
 Scrollback, Toggle Quick Terminal, Secure Keyboard Entry, About, Open
 Preferences, Open Theme & Settings, Export Scrollback, Pipe Scrollback
-to Pager, Toggle Auto Approve, Set Tab Title, Move Tab to New Window.
+to Pager, Toggle Auto Approve, Set Tab Title, Move Tab to New Window,
+Remote Devices….
 
 > Unbound ⌘-combination keys are swallowed and never leak to the pty.
+
+## Windows of Another Device
+
+While a window mirrored from a remote device has the focus, the same keys act
+on the machine the command belongs to:
+
+| Runs on | Actions |
+|---|---|
+| That device | New Tab, New Window, Close Tab (⌘W; the last pane open there stays open and only its window here closes), Add Pane, Resize Split, Equalize Splits, Move Tab, Move Tab to New Window, Set Tab Title, Rename Session, Toggle Auto Approve, new float and float collapse / maximize / anchor |
+| This machine | everything that only looks or moves here: copy, search, scrolling, copy mode, font size, zoom, focus, tab selection, palette, settings, Clear Scrollback (of the copy kept here), Quick Terminal, Scratch Terminal (opens in this machine's home), Close Window and Quit (the panes there stay open) |
+| The pane there, from here | Paste, Compose Prompt |
+| Not available here | widget programs, `spawn:` commands, Clear, Discard Restored History, Checkpoint Scrollback |
+
+A change that the device refuses, or that is made while it is away, changes
+nothing and says so.
 
 ## Global System Hotkeys
 
@@ -252,6 +268,15 @@ pty.
 | ↑ / ↓ | Move selection |
 | ⌘⇧P | Close (toggle) |
 | Printable characters | Append to query (subsequence filtering) |
+
+### Remote Devices
+
+| Key | Behavior |
+|---|---|
+| ↑ / ↓ | Move selection |
+| Enter | On a device: ask whether to approve or revoke it. In the question: take the selected answer (Not now at first) |
+| ⌘C | Copy the fingerprint of the selected line; the other lines of a device copy the key that it uses or asks with |
+| Escape | Back from the question to the list, then close |
 
 ### Session Overview (⌘⇧O)
 

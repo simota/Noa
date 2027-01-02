@@ -468,6 +468,11 @@ impl App {
                 .map(|(id, _)| *id),
             NameOverrideTarget::Terminal(pane) => self.script_pane_window(PaneId::new(pane)),
         };
+        if let (NameOverrideTarget::Tab(_), Some(window_id)) = (&target, window_id)
+            && self.set_title_on_host(window_id, title.as_deref().unwrap_or_default())
+        {
+            return;
+        }
         let Some(state) = window_id.and_then(|id| self.windows.get_mut(&id)) else {
             return;
         };
@@ -641,6 +646,11 @@ impl App {
         // `new tab in <window>` whose window failed to appear (or closed
         // since): drop, like any action whose target is gone.
         if !new_group && !self.windows.values().any(|state| state.group.0 == group) {
+            forget(self);
+            return;
+        }
+        if !new_group && self.mirror_device_of_group(WindowGroupId(group)).is_some() {
+            log::warn!("a script cannot open a tab in a window of another device");
             forget(self);
             return;
         }

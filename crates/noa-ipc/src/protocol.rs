@@ -9,6 +9,8 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::history::HistoryPosition;
+
 /// Current protocol major version. Version 3 requires cell-exact seed replay
 /// (`CSI > Ph;Pl;Pw $ v` and `CSI > Ph;Pl $ x`) on attach clients.
 pub const PROTOCOL_VERSION: u64 = 3;
@@ -603,20 +605,28 @@ pub enum SplitDirection {
 pub enum EventKind {
     StateChanged,
     Output,
+    Layout,
 }
 
 /// One `noa.updateSubscription` `events` element: an [`EventKind`] given as
-/// the string `"state_changed"` or `"output"`. Any other JSON value fails,
+/// the string `"state_changed"`, `"output"` or `"layout"`. Any other JSON value fails,
 /// including the map form that [`EventKind`]'s own `Deserialize` accepts,
 /// and the server answers that with -32602.
 struct EventKindName(EventKind);
 
 impl<'de> Deserialize<'de> for EventKindName {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        EventKind::deserialize(de::IntoDeserializer::<D::Error>::into_deserializer(name))
-            .map(EventKindName)
+        variant_name(deserializer).map(EventKindName)
     }
+}
+
+pub(crate) fn variant_name<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    T::deserialize(de::IntoDeserializer::<D::Error>::into_deserializer(name))
 }
 
 // ---- noa.hello ----
@@ -648,6 +658,8 @@ pub struct HelloResult {
     /// ([`SERVER_CAPABILITIES`]); empty from a server predating the field.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<String>,
 }
 
 // ---- noa.listPanels ----
@@ -778,6 +790,12 @@ pub struct PaneIdParams {
 #[serde(rename_all = "camelCase")]
 pub struct AttachParams {
     pub pane_id: WireId,
+    #[serde(default)]
+    pub takeover: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
 }
 
 /// Connection information for one reserved raw attach channel. Deliberately
@@ -788,6 +806,68 @@ pub struct AttachParams {
 pub struct AttachResult {
     pub attach_token: String,
     pub attach_url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttachSeedHistory {
+    pub history: HistoryPosition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachAcknowledgement {
+    #[serde(rename = "applied")]
+    pub applied_bytes: u64,
+    #[serde(
+        rename = "repaint",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub asks_for_a_repaint: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachRepaint {
+    #[serde(rename = "repaint")]
+    pub seed_bytes: u64,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryPosition>,
+}
+
+pub(crate) fn parse_attach_frame<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    let is_an_object_and_not_an_array = text.trim_start().starts_with('{');
+    is_an_object_and_not_an_array
+        .then(|| serde_json::from_str(text).ok())
+        .flatten()
+}
+
+const MAX_GRID_AXIS: u16 = 4096;
+const MAX_GRID_CELLS: u32 = 1024 * 1024;
+
+pub(crate) fn is_grid_size(cols: u16, rows: u16) -> bool {
+    let axis = 1..=MAX_GRID_AXIS;
+    axis.contains(&cols)
+        && axis.contains(&rows)
+        && u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachConflictData {
+    pub takeover: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseLostData {
+    pub taken_over: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -802,6 +882,57 @@ pub struct ResizePaneParams {
     pub pane_id: WireId,
     pub cols: u16,
     pub rows: u16,
+}
+
+pub const CAPABILITY_PANE_ASKS_V1: &str = "paneAsksV1";
+
+pub const PALETTE_COLORS: usize = 256;
+
+pub type WirePalette = [(u8, u8, u8); PALETTE_COLORS];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeAsksParams {
+    pub pane_id: WireId,
+    pub colors: PaneColors,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneColors {
+    #[serde(with = "hex_color")]
+    pub background: (u8, u8, u8),
+    #[serde(with = "hex_color")]
+    pub cursor: (u8, u8, u8),
+    #[serde(with = "hex_color")]
+    pub foreground: (u8, u8, u8),
+    #[serde(with = "hex_palette")]
+    pub palette: Box<WirePalette>,
+}
+
+mod hex_palette {
+    use super::{WirePalette, hex_color};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    struct HexColor(#[serde(with = "hex_color")] (u8, u8, u8));
+
+    pub fn serialize<S: Serializer>(
+        palette: &WirePalette,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(palette.iter().copied().map(HexColor))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<WirePalette>, D::Error> {
+        let colors = Vec::<HexColor>::deserialize(deserializer)?;
+        let colors: Box<[_]> = colors.into_iter().map(|HexColor(color)| color).collect();
+        colors
+            .try_into()
+            .map_err(|_| D::Error::custom("a palette has 256 colors"))
+    }
 }
 
 // ---- noa.newTab ----
@@ -835,6 +966,8 @@ pub const CAPABILITY_BOARD_TAB: &str = "boardTab";
 /// [`SERVER_CAPABILITIES`]: the backend adds it only once its timeline
 /// service started (`IpcBackend::capabilities`).
 pub const CAPABILITY_BOARD_TIMELINE_V1: &str = "boardTimelineV1";
+
+pub const CAPABILITY_ATTACH_ACKNOWLEDGE: &str = "attachAcknowledge";
 
 /// Every capability this server advertises in `noa.hello`.
 pub const SERVER_CAPABILITIES: &[&str] = &[CAPABILITY_BOARD_TAB];

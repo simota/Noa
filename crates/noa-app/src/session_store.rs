@@ -581,6 +581,13 @@ impl SessionStore {
         }
     }
 
+    pub(crate) fn name_agent(&mut self, id: SessionCardId, kind: AgentKind) {
+        if let Some(card) = self.cards.get_mut(&id) {
+            card.spawn_kind = kind;
+            card.refresh_agent_kind();
+        }
+    }
+
     pub(crate) fn pending_agent_kind(&self, id: SessionCardId) -> AgentKind {
         self.pending_agents
             .get(&id)

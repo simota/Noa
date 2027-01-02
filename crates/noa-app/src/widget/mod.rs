@@ -61,6 +61,47 @@ pub(crate) struct WidgetHandle {
     settled: Receiver<()>,
 }
 
+static RUNNING_SERVICES: Mutex<Vec<(PathBuf, Arc<AtomicBool>)>> =
+    parking_lot::const_mutex(Vec::new());
+
+struct RunningService {
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
+impl RunningService {
+    fn new(root: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        RUNNING_SERVICES.lock().push((root.clone(), stop.clone()));
+        Self { root, stop }
+    }
+
+    fn open_store(&self, tx: &Sender<Message>) -> Result<Store, WidgetError> {
+        loop {
+            let another_is_ending = self.another_is_ending();
+            match Store::open(self.root.clone(), true, tx.clone()) {
+                Err(error) if another_is_ending && error.kind == WidgetErrorKind::Busy => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                opened => return opened,
+            }
+        }
+    }
+
+    fn another_is_ending(&self) -> bool {
+        RUNNING_SERVICES.lock().iter().any(|(root, stop)| {
+            *root == self.root && !Arc::ptr_eq(stop, &self.stop) && stop.load(Ordering::Acquire)
+        })
+    }
+}
+
+impl Drop for RunningService {
+    fn drop(&mut self) {
+        RUNNING_SERVICES
+            .lock()
+            .retain(|(_, stop)| !Arc::ptr_eq(stop, &self.stop));
+    }
+}
+
 pub(crate) fn start(root: PathBuf, shared: Arc<Mutex<IpcShared>>) -> io::Result<WidgetHandle> {
     let (tx, rx) = bounded(64);
     let stop = Arc::new(AtomicBool::new(false));
@@ -69,10 +110,11 @@ pub(crate) fn start(root: PathBuf, shared: Arc<Mutex<IpcShared>>) -> io::Result<
     let worker_stop = stop.clone();
     let worker_opened = opened.clone();
     let worker_tx = tx.clone();
+    let running = RunningService::new(root, stop.clone());
     thread::Builder::new()
         .name("noa-widgets".into())
         .spawn(move || {
-            let store = Store::open(root, true, worker_tx);
+            let store = running.open_store(&worker_tx);
             let _ = worker_opened.set(store.is_ok());
             drop(settle);
             let mut store = match store {

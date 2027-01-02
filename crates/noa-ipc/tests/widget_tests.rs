@@ -75,6 +75,7 @@ fn start(enabled: bool, scopes: &[&str]) -> (Arc<Backend>, noa_ipc::ServerHandle
             allowed_scopes: ScopeSet::from_strings(scopes.iter().copied()),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend.clone(),
         Broadcaster::new(),

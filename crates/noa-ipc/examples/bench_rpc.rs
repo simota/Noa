@@ -160,6 +160,7 @@ fn start(panels: usize) -> noa_ipc::ServerHandle {
             allowed_scopes: ScopeSet::from_strings(["read", "input", "control"]),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),

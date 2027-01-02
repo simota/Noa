@@ -3,11 +3,11 @@ use super::super::*;
 /// How long a hover-path probe answer stays authoritative before a
 /// background revalidation is kicked off (files appear and vanish under a
 /// live shell).
-const PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+pub(in crate::app) const PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 /// Probe-cache size cap; completed entries are dropped wholesale when full
 /// (hover churn is tiny — this only guards unbounded growth over a long
 /// session), while in-flight entries always survive.
-const PATH_PROBE_CACHE_CAP: usize = 1024;
+pub(in crate::app) const PATH_PROBE_CACHE_CAP: usize = 1024;
 /// Global cap on concurrently outstanding probe workers. A wedged network
 /// volume holds its slot until the stat returns; once every slot is
 /// occupied, new probes are deferred (retried by later hover events) rather
@@ -157,6 +157,13 @@ impl App {
             let Some(target) = state.active_split_drag.clone() else {
                 return false;
             };
+            if state.mirror.is_some() {
+                state.window.request_redraw();
+                if let Some(ratio) = target.ratio_at(point) {
+                    self.want_ratio_on_host(window_id, ratio);
+                }
+                return true;
+            }
             resize_split_to_drag_point(&mut state.split_tree, &target, point);
             state.window.clone()
         };
@@ -167,10 +174,14 @@ impl App {
     }
 
     pub(in crate::app) fn finish_active_split_drag(&mut self, window_id: WindowId) -> bool {
-        self.windows
-            .get_mut(&window_id)
-            .and_then(|state| state.active_split_drag.take())
-            .is_some()
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return false;
+        };
+        let was_dragged = state.active_split_drag.take().is_some();
+        if was_dragged && state.mirror.is_some() {
+            state.window.request_redraw();
+        }
+        was_dragged
     }
 
     pub(in crate::app) fn pane_cell_at_position(
@@ -360,6 +371,9 @@ impl App {
         let state = self.windows.get(&window_id)?;
         let pane_id = state.last_mouse_pane?;
         let surface = state.surfaces.get(&pane_id)?;
+        if surface.mirrored_from().is_some() {
+            return self.hover_mirrored_link(window_id, pane_id);
+        }
         let cell = surface.last_mouse_cell?;
 
         let terminal = surface.terminal.lock();
@@ -593,6 +607,11 @@ impl App {
         let state = self.windows.get(&window_id)?;
         let pane_id = state.last_mouse_pane?;
         let surface = state.surfaces.get(&pane_id)?;
+        if surface.mirrored_from().is_some() {
+            return link_modifier_held(self.modifiers)
+                .then(|| surface.clicked_mirrored_link(self.config.link_osc8))
+                .flatten();
+        }
         let hover_link = surface.hover_link?;
         let cell = surface.last_mouse_cell?;
 
@@ -611,12 +630,12 @@ impl App {
             return Some(
                 match noa_grid::local_file_uri_path(uri).filter(|_| !surface.is_remote()) {
                     Some(path) => LinkTarget::FileUri(path.into()),
-                    None => LinkTarget::Uri(uri.clone()),
+                    None => link_open::uri_target(uri, surface.mirrored_from()),
                 },
             );
         }
         if let Some(url) = line.url_at(cell.x) {
-            return Some(LinkTarget::Uri(url.uri));
+            return Some(link_open::uri_target(&url.uri, surface.mirrored_from()));
         }
         // Same remote gate as `hover_link_target` — a remote pane's paths
         // are another host's files.
@@ -649,7 +668,7 @@ impl App {
 
 /// The viewport underline range for a match spanning `start..=end`
 /// (`(row index in line.rows, x)` corners).
-fn hover_range(
+pub(in crate::app) fn hover_range(
     line: &noa_grid::LogicalLine<'_>,
     start: (usize, u16),
     end: (usize, u16),
@@ -663,7 +682,10 @@ fn hover_range(
     }
 }
 
-fn path_hover_range(line: &noa_grid::LogicalLine<'_>, m: &noa_grid::PathMatch) -> HoverLink {
+pub(in crate::app) fn path_hover_range(
+    line: &noa_grid::LogicalLine<'_>,
+    m: &noa_grid::PathMatch,
+) -> HoverLink {
     hover_range(line, (m.start_row, m.start_x), (m.end_row, m.end_x))
 }
 
@@ -692,7 +714,7 @@ fn resolve_hover_path(path: &str, cwd: Option<&str>) -> Option<std::path::PathBu
 /// Pure core of [`resolve_hover_path`] with `$HOME` injected, so tests can
 /// exercise `~/` expansion without mutating process-global environment
 /// state (cargo runs tests multi-threaded; `set_var` is unsafe there).
-fn resolve_hover_path_with(
+pub(crate) fn resolve_hover_path_with(
     path: &str,
     cwd: Option<&str>,
     home: Option<&std::ffi::OsStr>,

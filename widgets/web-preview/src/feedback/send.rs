@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -13,6 +14,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::host_noa::HostNoa;
 use crate::paths::identity_of;
 
 const SCOPES: [&str; 3] = ["read", "control", "input"];
@@ -63,6 +65,10 @@ pub struct Courier {
 impl Courier {
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Courier {
         Self::over(connect_to_noa, wake)
+    }
+
+    pub fn to_the_host(noa: HostNoa, wake: Arc<dyn Fn() + Send + Sync>) -> Courier {
+        Self::over(move || connect_to_the_host(&noa), wake)
     }
 
     fn over<N: Noa>(
@@ -121,34 +127,46 @@ trait Noa {
         options: SendTextOptions,
     ) -> std::result::Result<(), ClientError>;
     fn pause(&mut self, time: Duration);
+    fn is_in(&mut self, panel: &Panel, identity: &Path) -> std::result::Result<bool, ClientError> {
+        Ok(is_of_the_worktree(Path::new(&panel.cwd), identity))
+    }
+}
+
+fn is_of_the_worktree(cwd: &Path, identity: &Path) -> bool {
+    identity_of(cwd).is_ok_and(|worktree| worktree == identity)
 }
 
 fn agent_panes(noa: &mut impl Noa, identity: &Path) -> Result<Vec<AgentPane>> {
     let instance = noa.instance().to_owned();
     let panels = noa.panes().map_err(unreadable_panes)?;
     let mut worktrees: HashMap<String, bool> = HashMap::new();
-    let mut panes: Vec<AgentPane> = panels
-        .iter()
-        .filter_map(|panel| {
-            let agent = panel.agent.as_ref()?;
-            let here = *worktrees.entry(panel.cwd.clone()).or_insert_with(|| {
-                identity_of(Path::new(&panel.cwd)).is_ok_and(|worktree| worktree == identity)
-            });
-            Some(AgentPane {
-                id: panel.pane_id.0,
-                instance: instance.clone(),
-                kind: agent.kind.clone().unwrap_or_default(),
-                name: panel.label.clone().unwrap_or_else(|| panel.name.clone()),
-                cwd: panel.cwd.clone(),
-                here,
-                refusal: supported_agent(panel)
-                    .and_then(|_| ready(panel))
-                    .err()
-                    .map(|error| error.message),
-            })
-        })
-        .collect();
-    panes.sort_by_key(|pane| !pane.here);
+    let mut panes = Vec::new();
+    for panel in panels.iter() {
+        let Some(agent) = &panel.agent else {
+            continue;
+        };
+        let here = match worktrees.get(&panel.cwd) {
+            Some(here) => *here,
+            None => {
+                let here = noa.is_in(panel, identity).map_err(unreadable_panes)?;
+                worktrees.insert(panel.cwd.clone(), here);
+                here
+            }
+        };
+        panes.push(AgentPane {
+            id: panel.pane_id.0,
+            instance: instance.clone(),
+            kind: agent.kind.clone().unwrap_or_default(),
+            name: panel.label.clone().unwrap_or_else(|| panel.name.clone()),
+            cwd: panel.cwd.clone(),
+            here,
+            refusal: supported_agent(panel)
+                .and_then(|_| ready(panel))
+                .err()
+                .map(|error| error.message),
+        });
+    }
+    panes.sort_by_key(|pane: &AgentPane| !pane.here);
     Ok(panes)
 }
 
@@ -587,10 +605,14 @@ fn is_number(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+enum Place {
+    Here { url: String, token: String },
+    AtTheHost(HostNoa),
+}
+
 struct RunningNoa {
     client: Client,
-    url: String,
-    token: String,
+    place: Place,
 }
 
 fn connect_to_noa() -> Result<RunningNoa> {
@@ -605,16 +627,36 @@ fn connect_to_noa() -> Result<RunningNoa> {
             )));
         }
     };
+    may_be_sent_to(&client, "この Noa", NEEDS_SCOPES.into()).map_err(unavailable)?;
+    let place = Place::Here { url, token };
+    Ok(RunningNoa { client, place })
+}
+
+fn connect_to_the_host(noa: &HostNoa) -> Result<RunningNoa> {
+    let client = noa.connect(SCOPES)?;
+    let whose = format!("{} の Noa", noa.host());
+    let needs_scopes = format!("{whose} がペインへの送信を許可していません");
+    may_be_sent_to(&client, &whose, needs_scopes)
+        .map_err(|reason| Error::new(ErrorCode::Unavailable, reason))?;
+    let place = Place::AtTheHost(noa.clone());
+    Ok(RunningNoa { client, place })
+}
+
+fn may_be_sent_to(
+    client: &Client,
+    whose: &str,
+    needs_scopes: String,
+) -> std::result::Result<(), String> {
     if !honours_refuse_shell(client.server_version()) {
-        return Err(unavailable(
-            "この Noa はシェルに戻ったペインへの送信を防げません（Noa 0.9.12 以降が必要）".into(),
+        return Err(format!(
+            "{whose} はシェルに戻ったペインへの送信を防げません（Noa 0.9.12 以降が必要）"
         ));
     }
     let granted = client.granted_scopes();
     if !granted.contains(Scope::Control) || !granted.contains(Scope::Input) {
-        return Err(unavailable(NEEDS_SCOPES.into()));
+        return Err(needs_scopes);
     }
-    Ok(RunningNoa { client, url, token })
+    Ok(())
 }
 
 const NEEDS_SCOPES: &str =
@@ -671,7 +713,7 @@ impl Noa for RunningNoa {
     }
 
     fn screen_tail(&mut self, pane: u64) -> std::result::Result<Vec<Row>, String> {
-        let mut reader = GridReader::connect(&self.url, &self.token)?;
+        let mut reader = GridReader::connect(&self.place)?;
         if reader.instance != self.client.server_instance_id() {
             return Err("Noa が再起動しています".into());
         }
@@ -690,6 +732,49 @@ impl Noa for RunningNoa {
     fn pause(&mut self, time: Duration) {
         thread::sleep(time);
     }
+
+    fn is_in(&mut self, panel: &Panel, identity: &Path) -> std::result::Result<bool, ClientError> {
+        let cwd = Path::new(&panel.cwd);
+        match &self.place {
+            Place::Here { .. } => Ok(is_of_the_worktree(cwd, identity)),
+            Place::AtTheHost(_) => is_of_the_worktree_there(&mut self.client, panel, identity),
+        }
+    }
+}
+
+fn is_of_the_worktree_there(
+    host: &mut Client,
+    panel: &Panel,
+    identity: &Path,
+) -> std::result::Result<bool, ClientError> {
+    match worktree_top_within(identity, host, panel) {
+        Ok(top) => Ok(top.is_some_and(|top| top == identity)),
+        Err(ClientError::Rpc { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn worktree_top_within(
+    identity: &Path,
+    host: &mut Client,
+    panel: &Panel,
+) -> std::result::Result<Option<PathBuf>, ClientError> {
+    let pane = panel.pane_id.0;
+    let directory = host.stat_file(pane, &panel.cwd)?;
+    let Some(real) = directory.and_then(|directory| directory.real_path) else {
+        return Ok(None);
+    };
+    for above in Path::new(&real)
+        .ancestors()
+        .take_while(|above| above.starts_with(identity))
+    {
+        let marks_a_worktree = above.join(".git");
+        let found = host.stat_file(pane, &marks_a_worktree.to_string_lossy())?;
+        if found.is_some() {
+            return Ok(Some(above.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Deserialize)]
@@ -708,31 +793,61 @@ struct Grid {
     has_more: bool,
 }
 
+trait Wire: Read + Write {}
+
+impl<T: Read + Write> Wire for T {}
+
+const URL_OVER_A_SOCKET: &str = "ws://localhost/";
+
+fn open_tcp(url: &str) -> std::result::Result<Box<dyn Wire>, String> {
+    let request = url
+        .into_client_request()
+        .map_err(|error| error.to_string())?;
+    let address: SocketAddr = request
+        .uri()
+        .authority()
+        .and_then(|authority| authority.as_str().parse().ok())
+        .ok_or_else(|| format!("Noa のアドレスを読めません: {url}"))?;
+    let stream = TcpStream::connect_timeout(&address, READ_TIMEOUT)
+        .and_then(|stream| {
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(READ_TIMEOUT))?;
+            stream.set_write_timeout(Some(READ_TIMEOUT))?;
+            Ok(stream)
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(Box::new(stream))
+}
+
+fn open_unix(socket: &Path) -> std::result::Result<Box<dyn Wire>, String> {
+    let stream = Client::open_unix(socket, READ_TIMEOUT).map_err(|error| error.to_string())?;
+    stream
+        .set_read_timeout(Some(READ_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(READ_TIMEOUT)))
+        .map_err(|error| error.to_string())?;
+    Ok(Box::new(stream))
+}
+
 struct GridReader {
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<Box<dyn Wire>>,
     instance: String,
     last_id: u64,
 }
 
 impl GridReader {
-    fn connect(url: &str, token: &str) -> std::result::Result<Self, String> {
-        let request = url
-            .into_client_request()
-            .map_err(|error| error.to_string())?;
-        let address: SocketAddr = request
-            .uri()
-            .authority()
-            .and_then(|authority| authority.as_str().parse().ok())
-            .ok_or_else(|| format!("Noa のアドレスを読めません: {url}"))?;
-        let stream = TcpStream::connect_timeout(&address, READ_TIMEOUT)
-            .and_then(|stream| {
-                stream.set_nodelay(true)?;
-                stream.set_read_timeout(Some(READ_TIMEOUT))?;
-                stream.set_write_timeout(Some(READ_TIMEOUT))?;
-                Ok(stream)
-            })
-            .map_err(|error| error.to_string())?;
-        let (socket, _) = tungstenite::client(request, stream).map_err(|error| match error {
+    fn connect(place: &Place) -> std::result::Result<Self, String> {
+        match place {
+            Place::Here { url, token } => Self::hello(url, open_tcp(url)?, token),
+            Place::AtTheHost(noa) => {
+                let access = noa.access().map_err(|error| error.message)?;
+                let stream = open_unix(&access.socket)?;
+                Self::hello(URL_OVER_A_SOCKET, stream, &access.token)
+            }
+        }
+    }
+
+    fn hello(url: &str, stream: Box<dyn Wire>, token: &str) -> std::result::Result<Self, String> {
+        let (socket, _) = tungstenite::client(url, stream).map_err(|error| match error {
             HandshakeError::Interrupted(_) => "Noa が応答しません".to_owned(),
             HandshakeError::Failure(error) => error.to_string(),
         })?;
@@ -2277,15 +2392,14 @@ mod tests {
             allowed_scopes: ScopeSet::from_strings(SCOPES),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         };
         let server = Server::start(config, backend.clone(), Broadcaster::new()).unwrap();
         let url = control_url("127.0.0.1", server.port());
         let client = Client::connect(&url, TOKEN, ScopeSet::from_strings(SCOPES)).unwrap();
-        let noa = RunningNoa {
-            client,
-            url,
-            token: TOKEN.into(),
-        };
+        let token = TOKEN.into();
+        let place = Place::Here { url, token };
+        let noa = RunningNoa { client, place };
         (backend, server, noa)
     }
 
@@ -2335,14 +2449,18 @@ mod tests {
         };
         let control = control_url("127.0.0.1", server.port());
         let screens = Mutex::new(vec![control.clone(), unanswered]);
-        let token = noa.token.clone();
+        let Place::Here { token, .. } = noa.place else {
+            unreachable!("the server of this test runs here");
+        };
         let courier = Courier::over(
             move || {
                 let scopes = ScopeSet::from_strings(SCOPES);
                 Ok(RunningNoa {
                     client: Client::connect(&control, &token, scopes).unwrap(),
-                    url: screens.lock().unwrap().pop().unwrap(),
-                    token: token.clone(),
+                    place: Place::Here {
+                        url: screens.lock().unwrap().pop().unwrap(),
+                        token: token.clone(),
+                    },
                 })
             },
             Arc::new(|| {}),

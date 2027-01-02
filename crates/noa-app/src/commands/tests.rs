@@ -567,6 +567,7 @@ fn action_names_map_to_commands() {
         AppCommand::Copy,
         AppCommand::Paste,
         AppCommand::AttachRemote,
+        AppCommand::OpenRemoteDevices,
         AppCommand::SendSelectionToPane,
         AppCommand::ExportScrollback,
         AppCommand::PipeScrollbackToPager,
@@ -1278,6 +1279,22 @@ fn ac28_the_tasks_widget_is_addressable_by_action_and_menu_id() {
         crate::command_palette::command_category(command),
         crate::command_palette::CommandCategory::Agents
     );
+}
+
+#[test]
+fn remote_devices_is_addressable_by_action_and_menu_id_and_has_no_key() {
+    let command = AppCommand::OpenRemoteDevices;
+    assert_eq!(command.action_name(), "remote-devices.open");
+    assert_eq!(
+        AppCommand::from_action_name("remote-devices.open"),
+        Some(command)
+    );
+    assert_eq!(AppCommand::from_menu_id(command.menu_id()), Some(command));
+    assert_eq!(
+        crate::command_palette::command_palette_title(command),
+        "Remote Devices\u{2026}"
+    );
+    assert_eq!(KeybindEngine::default().chord_for(command), None);
 }
 
 #[test]

@@ -14,6 +14,7 @@ mod keys;
 mod keyword;
 mod launch;
 mod parser;
+mod remote;
 mod show;
 mod writer;
 
@@ -31,6 +32,7 @@ pub use launch::{
 pub use parser::{
     Diagnostic, Directive, parse_directives, parse_overrides, terminal_color_from_str,
 };
+pub use remote::{RemoteHub, RemoteName};
 pub use show::{scrollback_limit_config_value, show_config, terminal_color_config_value};
 pub use writer::{
     ConfigUndo, apply_updates, resolve_symlinks as resolve_config_symlinks, write_config_updates,
@@ -1318,6 +1320,9 @@ pub struct StartupConfig {
     /// `client-token-file`: path to a bearer token file. The file is read
     /// only when [`Self::client_token`] is not configured directly.
     pub client_token_file: Option<PathBuf>,
+    pub remote_hub: Option<RemoteHub>,
+    pub remote_name: Option<RemoteName>,
+    pub remote_host: bool,
     /// What a new pane runs, where and with which environment (`command`,
     /// `initial-command`, `working-directory`,
     /// `window-inherit-working-directory`, `env`, `term`,
@@ -1439,6 +1444,9 @@ impl Default for StartupConfig {
             client_remote: None,
             client_token: None,
             client_token_file: None,
+            remote_hub: None,
+            remote_name: None,
+            remote_host: false,
             launch: LaunchConfig::default(),
             selection_word_chars: None,
         }
@@ -1567,6 +1575,9 @@ pub struct ConfigOverrides {
     pub client_remote: Option<String>,
     pub client_token: Option<String>,
     pub client_token_file: Option<PathBuf>,
+    pub remote_hub: Option<RemoteHub>,
+    pub remote_name: Option<RemoteName>,
+    pub remote_host: Option<bool>,
     pub launch: LaunchOverrides,
     pub selection_word_chars: Option<String>,
 }
@@ -1713,6 +1724,9 @@ macro_rules! impl_redacted_config_debug {
                     .field("client_remote", &self.client_remote)
                     .field("client_token", &client_token)
                     .field("client_token_file", &self.client_token_file)
+                    .field("remote_hub", &self.remote_hub)
+                    .field("remote_name", &self.remote_name)
+                    .field("remote_host", &self.remote_host)
                     .field("launch", &self.launch)
                     .field("selection_word_chars", &self.selection_word_chars)
                     .finish()
@@ -1943,6 +1957,9 @@ impl ConfigOverrides {
             client_remote: higher_priority.client_remote.or(self.client_remote),
             client_token: higher_priority.client_token.or(self.client_token),
             client_token_file: higher_priority.client_token_file.or(self.client_token_file),
+            remote_hub: higher_priority.remote_hub.or(self.remote_hub),
+            remote_name: higher_priority.remote_name.or(self.remote_name),
+            remote_host: higher_priority.remote_host.or(self.remote_host),
             launch: self.launch.merge(higher_priority.launch),
             selection_word_chars: higher_priority
                 .selection_word_chars
@@ -2152,6 +2169,9 @@ impl ConfigOverrides {
             client_remote: self.client_remote.or(base.client_remote),
             client_token: self.client_token.or(base.client_token),
             client_token_file: self.client_token_file.or(base.client_token_file),
+            remote_hub: self.remote_hub.or(base.remote_hub),
+            remote_name: self.remote_name.or(base.remote_name),
+            remote_host: self.remote_host.unwrap_or(base.remote_host),
             launch: self.launch.apply_to(base.launch),
             selection_word_chars: self.selection_word_chars.or(base.selection_word_chars),
         }
@@ -2477,6 +2497,14 @@ pub fn timeline_visits_path_in(data_dir: &Path) -> PathBuf {
     data_dir.join("noa").join("timeline-visits.json")
 }
 
+pub fn remote_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|path| remote_dir_in(&path))
+}
+
+pub fn remote_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("noa").join("remote")
+}
+
 /// Every file the config at `path` includes via `config-file`, directly or
 /// transitively (optional includes that don't exist yet included), so a
 /// live-reload watcher can track edits to split-out config files. An
@@ -2582,6 +2610,33 @@ mod tests {
 
     fn unique_temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("noa-config-lib-{name}-{}", std::process::id()))
+    }
+
+    fn create_new_temp_dir(name: &str) -> PathBuf {
+        for attempt in 0..=u32::MAX {
+            let dir = unique_temp_dir(&format!("{name}-{attempt}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create {}: {error}", dir.display()),
+            }
+        }
+        panic!("every temporary directory name for {name} is taken");
+    }
+
+    #[test]
+    fn a_new_temp_dir_leaves_an_existing_one_alone() {
+        let existing = create_new_temp_dir("taken");
+        fs::write(existing.join("kept"), "content").unwrap();
+        let created = create_new_temp_dir("taken");
+        let created_is_empty = fs::read_dir(&created).unwrap().next().is_none();
+        let kept = fs::read_to_string(existing.join("kept")).unwrap();
+        fs::remove_dir_all(&created).unwrap();
+        fs::remove_dir_all(&existing).unwrap();
+
+        assert_ne!(created, existing);
+        assert!(created_is_empty);
+        assert_eq!(kept, "content");
     }
 
     #[test]
@@ -2696,6 +2751,9 @@ mod tests {
                 client_remote: None,
                 client_token: None,
                 client_token_file: None,
+                remote_hub: None,
+                remote_name: None,
+                remote_host: false,
                 launch: LaunchConfig::default(),
                 selection_word_chars: None,
             }
@@ -3093,6 +3151,18 @@ font-size = 15.5
     }
 
     #[test]
+    fn remote_dir_sits_beside_the_session_state_file() {
+        let data_dir = Path::new("/tmp/data");
+        assert_eq!(
+            remote_dir_in(data_dir),
+            session_state_path_in(data_dir)
+                .parent()
+                .expect("session state lives in a directory")
+                .join("remote")
+        );
+    }
+
+    #[test]
     fn a_ctl_journal_is_one_file_per_surface_beside_the_session_state_file() {
         let data_dir = Path::new("/tmp/data");
         let dir = session_state_path_in(data_dir)
@@ -3288,6 +3358,107 @@ font-size = 15.5
         assert_eq!(resolved.client_remote.as_deref(), Some("cli.example:61771"));
         assert_eq!(resolved.client_token.as_deref(), Some("file-direct-token"));
         assert_eq!(resolved.client_token_file, Some(cli_token_path));
+    }
+
+    #[test]
+    fn remote_keys_parse_and_default_to_off() {
+        let default = ConfigOverrides::default().apply_to(StartupConfig::default());
+        assert_eq!(default.remote_hub, None);
+        assert_eq!(default.remote_name, None);
+        assert!(!default.remote_host);
+
+        for hub in ["hub.example", "noa@hub.example:443", "noa@[2001:db8::1]:22"] {
+            let (overrides, diagnostics) = parse_overrides(
+                test_path(),
+                &format!("remote-hub = {hub}\nremote-name = home-mini\nremote-host = true"),
+            );
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let resolved = overrides.apply_to(StartupConfig::default());
+            assert_eq!(resolved.remote_hub, RemoteHub::parse(hub));
+            assert!(resolved.remote_hub.is_some());
+            assert_eq!(resolved.remote_name.unwrap().as_str(), "home-mini");
+            assert!(resolved.remote_host);
+        }
+    }
+
+    #[test]
+    fn refused_remote_values_diagnose_and_stay_unset() {
+        for line in [
+            "remote-hub = \"\"",
+            "remote-hub = \"  \"",
+            "remote-hub = -oProxyCommand=x",
+            "remote-hub = a b",
+            "remote-hub = h;id",
+            "remote-hub = h\u{1b}",
+            "remote-hub = h:0",
+            "remote-hub = h:70000",
+            "remote-name = \"\"",
+            "remote-name = -home",
+            "remote-name = Home",
+            "remote-name = abcdefghijklmnopqrstuvwxyz0123456",
+            "remote-host = yes",
+        ] {
+            let (overrides, diagnostics) = parse_overrides(test_path(), line);
+            assert_eq!(diagnostics.len(), 1, "{line:?}: {diagnostics:?}");
+            let key = line.split_once(" =").unwrap().0;
+            assert!(diagnostics[0].message.contains(key), "{diagnostics:?}");
+            let resolved = overrides.apply_to(StartupConfig::default());
+            assert_eq!(resolved.remote_hub, None, "{line:?}");
+            assert_eq!(resolved.remote_name, None, "{line:?}");
+            assert!(!resolved.remote_host, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn remote_keys_layer_cli_over_file_over_defaults() {
+        let dir = create_new_temp_dir("remote-keys-layering");
+        let config_path = dir.join("config");
+        let legacy_path = dir.join("config.toml");
+        fs::write(
+            &config_path,
+            "remote-hub = noa@file.example\nremote-name = file-name\nremote-host = true\n",
+        )
+        .unwrap();
+        let load = |cli| {
+            let (config, diagnostics) =
+                load_startup_config_from(&config_path, &legacy_path, cli).unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            config
+        };
+
+        let file_only = load(ConfigOverrides::default());
+        let cli_hub = RemoteHub::parse("cli.example:443");
+        let layered = load(ConfigOverrides {
+            remote_hub: cli_hub.clone(),
+            remote_host: Some(false),
+            ..Default::default()
+        });
+        let named = |name| ConfigOverrides {
+            remote_name: RemoteName::parse(name),
+            ..Default::default()
+        };
+        let cli_name = load(named("cli-name"));
+        let refused_cli_name = load(named("Home"));
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(file_only.remote_hub, RemoteHub::parse("noa@file.example"));
+        assert_eq!(file_only.remote_name, RemoteName::parse("file-name"));
+        assert!(file_only.remote_host);
+        assert_eq!(layered.remote_hub, cli_hub);
+        assert_eq!(layered.remote_name, RemoteName::parse("file-name"));
+        assert!(!layered.remote_host);
+        assert_eq!(cli_name.remote_name, RemoteName::parse("cli-name"));
+        assert_eq!(refused_cli_name.remote_name, file_only.remote_name);
+        assert!(file_only.remote_name.is_some());
+
+        for (name, expected) in [("cli-name", Some("cli-name")), ("Home", None)] {
+            let (config, diagnostics) = load_startup_config_without_files(named(name)).unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert_eq!(
+                config.remote_name.as_ref().map(RemoteName::as_str),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -486,6 +486,7 @@ struct SessionState {
     requests: Vec<(Request, Origin)>,
     watchers: Vec<(u64, Arc<Outbox>)>,
     attached: u64,
+    expected_to_come_back: usize,
     ended: Option<String>,
 }
 
@@ -499,6 +500,7 @@ impl FakeSession {
             requests: Vec::new(),
             watchers: Vec::new(),
             attached: 0,
+            expected_to_come_back: 0,
             ended: None,
         })))
     }
@@ -523,6 +525,10 @@ impl FakeSession {
             .iter()
             .map(|(_, outbox)| outbox.clone())
             .collect()
+    }
+
+    pub fn expected_to_come_back(&self) -> usize {
+        self.0.lock().unwrap().expected_to_come_back
     }
 
     pub fn end(&self, reason: &str) {
@@ -555,6 +561,10 @@ impl Session for FakeSession {
     fn detach(&self, watcher: u64) {
         let mut state = self.0.lock().unwrap();
         state.watchers.retain(|(id, _)| *id != watcher);
+    }
+
+    fn expect_a_window_to_come_back(&self) {
+        self.0.lock().unwrap().expected_to_come_back += 1;
     }
 
     fn ended(&self) -> Option<String> {

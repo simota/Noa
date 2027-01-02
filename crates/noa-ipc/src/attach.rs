@@ -7,8 +7,8 @@
 //! seed before the server performs any WebSocket writes.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -16,6 +16,8 @@ use rand::RngCore;
 
 use crate::auth::constant_time_eq;
 use crate::backend::PaneRef;
+#[cfg(unix)]
+use crate::rest::{Waker, Wakes, wake_pair};
 
 /// One-time attach reservations expire quickly so an abandoned control RPC
 /// cannot pin a pane indefinitely.
@@ -29,13 +31,21 @@ pub const ATTACH_OUTPUT_CAPACITY_BYTES: usize = 1024 * 1024;
 /// drained; no accepted byte is silently dropped.
 pub const ATTACH_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub const ATTACH_UNACKNOWLEDGED_LIMIT_BYTES: u64 = 64 * 1024;
+
+pub const ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES: u64 = 32 * 1024;
+
+pub const ATTACH_ACKNOWLEDGE_EVERY_BYTES: u64 = 32 * 1024;
+
+pub const ATTACH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Payload bound for every raw attach Binary message. Keeping application
 /// chunks well below both peers' 256 KiB WebSocket frame cap makes large
 /// seeds, pastes, and PTY bursts independent of tungstenite fragmentation.
-pub(crate) const ATTACH_BINARY_CHUNK_BYTES: usize = 64 * 1024;
+pub const ATTACH_BINARY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Aggregate client-side seed cap. It covers the maximum valid two-screen
-/// grid (2 × `MAX_RESIZE_CELLS`) even when every cell carries full RGB/SGR
+/// grid (2 × `MAX_GRID_CELLS`) even when every cell carries full RGB/SGR
 /// state plus a full 64-codepoint combining tail — about 830 bytes of seed
 /// per cell, ~1.7 GiB in all — while still bounding a peer that never sends
 /// the seed terminator.
@@ -52,14 +62,46 @@ pub(crate) struct LeaseIdentity {
     pub generation: u64,
 }
 
-pub(crate) struct AttachReservation {
-    pub token: String,
-    pub identity: LeaseIdentity,
+#[derive(Debug, Default)]
+struct LeaseEnd {
+    taken_over: AtomicBool,
+    expired: AtomicBool,
+    wakes: Mutex<Weak<OutputInner>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+pub(crate) struct AttachLease {
+    pub identity: LeaseIdentity,
+    pub acknowledges: bool,
+    pub is_told_history: bool,
+    end: Arc<LeaseEnd>,
+}
+
+impl AttachLease {
+    pub fn was_taken_over(&self) -> bool {
+        self.end.taken_over.load(Ordering::Acquire)
+    }
+
+    pub fn wake_at_its_end(&self, receiver: &AttachOutputReceiver) {
+        *self.end.wakes.lock() = Arc::downgrade(&receiver.inner);
+    }
+}
+
+impl PartialEq for AttachLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+pub(crate) struct AttachReservation {
+    pub token: String,
+    pub lease: AttachLease,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReserveError {
-    Conflict,
+    Conflict { holder: Option<String> },
+    ServerStopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,14 +116,26 @@ enum LeasePhase {
 }
 
 struct LeaseEntry {
+    issuer: Arc<Issuer>,
     generation: u64,
     phase: LeasePhase,
+    acknowledges: bool,
+    is_told_history: bool,
+    end: Arc<LeaseEnd>,
+}
+
+#[derive(Default)]
+struct Issuer {
+    client_name: Option<String>,
+    stopped: AtomicBool,
 }
 
 #[derive(Default)]
 struct RegistryState {
     panes: HashMap<PaneRef, LeaseEntry>,
     tokens: HashMap<String, PaneRef>,
+    #[cfg(test)]
+    activity_checks: HashMap<PaneRef, u32>,
 }
 
 /// Server-owned single-attach registry. Every mutation is generation-aware so
@@ -89,18 +143,66 @@ struct RegistryState {
 #[derive(Clone, Default)]
 pub(crate) struct AttachRegistry {
     state: Arc<Mutex<RegistryState>>,
+    issuer: Arc<Issuer>,
 }
 
 impl AttachRegistry {
+    pub fn for_server(&self, client_name: Option<String>) -> Self {
+        AttachRegistry {
+            state: self.state.clone(),
+            issuer: Arc::new(Issuer {
+                client_name,
+                stopped: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn stop(&self) -> Vec<LeaseIdentity> {
+        let mut state = self.state.lock();
+        self.issuer.stopped.store(true, Ordering::Relaxed);
+        let released: Vec<LeaseIdentity> = state
+            .panes
+            .iter()
+            .filter(|(_, entry)| Arc::ptr_eq(&entry.issuer, &self.issuer))
+            .map(|(&pane, entry)| LeaseIdentity {
+                pane,
+                generation: entry.generation,
+            })
+            .collect();
+        for identity in &released {
+            remove_pane(&mut state, identity.pane);
+        }
+        released
+    }
+
     pub fn reserve(&self, pane: PaneRef) -> Result<AttachReservation, ReserveError> {
         self.reserve_at(pane, Instant::now())
     }
 
+    pub fn take_over(&self, pane: PaneRef) -> Result<AttachReservation, ReserveError> {
+        self.grant_at(pane, Instant::now(), end_lease_for_takeover)
+    }
+
     fn reserve_at(&self, pane: PaneRef, now: Instant) -> Result<AttachReservation, ReserveError> {
+        self.grant_at(pane, now, |_, _| ())
+    }
+
+    fn grant_at(
+        &self,
+        pane: PaneRef,
+        now: Instant,
+        end_present_lease: impl FnOnce(&mut RegistryState, PaneRef),
+    ) -> Result<AttachReservation, ReserveError> {
         let mut state = self.state.lock();
+        if self.issuer.stopped.load(Ordering::Relaxed) {
+            return Err(ReserveError::ServerStopped);
+        }
+        end_present_lease(&mut state, pane);
         cleanup_expired(&mut state, now);
-        if state.panes.contains_key(&pane) {
-            return Err(ReserveError::Conflict);
+        if let Some(present) = state.panes.get(&pane) {
+            return Err(ReserveError::Conflict {
+                holder: present.issuer.client_name.clone(),
+            });
         }
 
         let generation = next_attach_generation();
@@ -110,25 +212,45 @@ impl AttachRegistry {
                 break candidate;
             }
         };
+        let end = Arc::<LeaseEnd>::default();
         state.tokens.insert(token.clone(), pane);
         state.panes.insert(
             pane,
             LeaseEntry {
+                issuer: self.issuer.clone(),
                 generation,
                 phase: LeasePhase::Reserved {
                     token: token.clone(),
                     expires_at: now + ATTACH_TOKEN_TTL,
                 },
+                acknowledges: false,
+                is_told_history: false,
+                end: end.clone(),
             },
         );
 
         Ok(AttachReservation {
             token,
-            identity: LeaseIdentity { pane, generation },
+            lease: AttachLease {
+                identity: LeaseIdentity { pane, generation },
+                acknowledges: false,
+                is_told_history: false,
+                end,
+            },
         })
     }
 
-    pub fn authenticate(&self, presented: &[u8]) -> Result<LeaseIdentity, AuthenticateError> {
+    pub fn expect_acknowledgements(&self, identity: LeaseIdentity, is_told_history: bool) {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.panes.get_mut(&identity.pane)
+            && entry.generation == identity.generation
+        {
+            entry.acknowledges = true;
+            entry.is_told_history = is_told_history;
+        }
+    }
+
+    pub fn authenticate(&self, presented: &[u8]) -> Result<AttachLease, AuthenticateError> {
         self.authenticate_at(presented, Instant::now())
     }
 
@@ -136,7 +258,7 @@ impl AttachRegistry {
         &self,
         presented: &[u8],
         now: Instant,
-    ) -> Result<LeaseIdentity, AuthenticateError> {
+    ) -> Result<AttachLease, AuthenticateError> {
         let mut state = self.state.lock();
 
         // The raw route is intentionally fixed (`/attach`), so the first
@@ -158,13 +280,25 @@ impl AttachRegistry {
             state.tokens.remove(&token);
             return Err(AuthenticateError::Invalid);
         };
-        let (generation, expires_at) = match &entry.phase {
-            LeasePhase::Reserved { expires_at, .. } => (entry.generation, *expires_at),
+        if !Arc::ptr_eq(&entry.issuer, &self.issuer) {
+            return Err(AuthenticateError::Invalid);
+        }
+        let expires_at = match &entry.phase {
+            LeasePhase::Reserved { expires_at, .. } => *expires_at,
             LeasePhase::Active => return Err(AuthenticateError::Invalid),
+        };
+        let lease = AttachLease {
+            identity: LeaseIdentity {
+                pane,
+                generation: entry.generation,
+            },
+            acknowledges: entry.acknowledges,
+            is_told_history: entry.is_told_history,
+            end: entry.end.clone(),
         };
 
         if now >= expires_at {
-            remove_pane(&mut state, pane);
+            expire_pane(&mut state, pane);
             return Err(AuthenticateError::Expired);
         }
 
@@ -175,7 +309,7 @@ impl AttachRegistry {
         if let Some(entry) = state.panes.get_mut(&pane) {
             entry.phase = LeasePhase::Active;
         }
-        Ok(LeaseIdentity { pane, generation })
+        Ok(lease)
     }
 
     pub fn release_pane(&self, pane: PaneRef) -> Option<LeaseIdentity> {
@@ -197,32 +331,62 @@ impl AttachRegistry {
         matches
     }
 
-    pub fn is_active(&self, identity: LeaseIdentity) -> bool {
-        self.state
-            .lock()
-            .panes
-            .get(&identity.pane)
-            .is_some_and(|entry| {
-                entry.generation == identity.generation && matches!(entry.phase, LeasePhase::Active)
-            })
+    /// Whether the backend has yet to hear that `lease` ended.
+    pub fn release(&self, lease: &AttachLease) -> bool {
+        self.release_generation(lease.identity) || lease.end.expired.load(Ordering::Acquire)
     }
 
-    /// Runs `operation` only while `identity` owns the current reservation or
-    /// active attach lease. The registry lock stays held through the operation
-    /// so a concurrent raw disconnect cannot invalidate the lease between the
-    /// ownership check and the protected action.
+    pub fn is_active(&self, identity: LeaseIdentity) -> bool {
+        let state = self.state.lock();
+        #[cfg(test)]
+        let state = {
+            let mut state = state;
+            *state.activity_checks.entry(identity.pane).or_default() += 1;
+            state
+        };
+        state.panes.get(&identity.pane).is_some_and(|entry| {
+            entry.generation == identity.generation && matches!(entry.phase, LeasePhase::Active)
+        })
+    }
+
+    /// `None` when `identity` does not own the pane's lease before
+    /// `operation`, which then does not run, or no longer owns it after.
     pub fn with_current_lease<T>(
         &self,
         identity: LeaseIdentity,
         operation: impl FnOnce() -> T,
     ) -> Option<T> {
+        if !self.is_current(identity) {
+            return None;
+        }
+        let result = operation();
+        self.is_current(identity).then_some(result)
+    }
+
+    fn is_current(&self, identity: LeaseIdentity) -> bool {
         let mut state = self.state.lock();
         cleanup_expired(&mut state, Instant::now());
         state
             .panes
             .get(&identity.pane)
             .is_some_and(|entry| entry.generation == identity.generation)
-            .then(operation)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl AttachRegistry {
+    pub fn activity_checks(&self, pane: PaneRef) -> u32 {
+        let state = self.state.lock();
+        state.activity_checks.get(&pane).copied().unwrap_or(0)
+    }
+
+    pub fn is_asleep(&self, pane: PaneRef) -> bool {
+        let state = self.state.lock();
+        let connection = state
+            .panes
+            .get(&pane)
+            .and_then(|entry| entry.end.wakes.lock().upgrade());
+        connection.is_some_and(|connection| connection.state.lock().parked)
     }
 }
 
@@ -254,15 +418,33 @@ fn cleanup_expired(state: &mut RegistryState, now: Instant) {
         })
         .collect();
     for pane in expired {
-        remove_pane(state, pane);
+        expire_pane(state, pane);
     }
 }
 
+fn expire_pane(state: &mut RegistryState, pane: PaneRef) {
+    if let Some(entry) = state.panes.get(&pane) {
+        entry.end.expired.store(true, Ordering::Release);
+    }
+    remove_pane(state, pane);
+}
+
+fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) {
+    if let Some(entry) = state.panes.get(&pane) {
+        entry.end.taken_over.store(true, Ordering::Release);
+    }
+    remove_pane(state, pane);
+}
+
 fn remove_pane(state: &mut RegistryState, pane: PaneRef) {
-    if let Some(entry) = state.panes.remove(&pane)
-        && let LeasePhase::Reserved { token, .. } = entry.phase
-    {
+    let Some(entry) = state.panes.remove(&pane) else {
+        return;
+    };
+    if let LeasePhase::Reserved { token, .. } = entry.phase {
         state.tokens.remove(&token);
+    }
+    if let Some(connection) = entry.end.wakes.lock().upgrade() {
+        connection.wake();
     }
 }
 
@@ -277,9 +459,60 @@ fn random_token() -> String {
     token
 }
 
+struct Acknowledged {
+    given_bytes: u64,
+    applied_bytes: u64,
+    is_behind: bool,
+    repaints: u64,
+    last_seed_at: Instant,
+}
+
+impl Acknowledged {
+    fn new(now: Instant) -> Self {
+        Self {
+            given_bytes: 0,
+            applied_bytes: 0,
+            is_behind: false,
+            repaints: 0,
+            last_seed_at: now,
+        }
+    }
+
+    fn unanswered(&self) -> u64 {
+        self.given_bytes - self.applied_bytes
+    }
+
+    fn admits(&mut self, queued: u64) -> bool {
+        self.is_behind |= queued + self.unanswered() > ATTACH_UNACKNOWLEDGED_LIMIT_BYTES;
+        !self.is_behind
+    }
+
+    fn give(&mut self, bytes: usize) {
+        self.given_bytes += bytes as u64;
+    }
+
+    fn give_seed(&mut self, bytes: usize) {
+        self.give(bytes);
+        self.last_seed_at = Instant::now();
+    }
+
+    fn resume_after_seed(&mut self, seed_bytes: usize) {
+        self.is_behind = false;
+        self.repaints += 1;
+        self.give_seed(seed_bytes);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeyondTheLimit {
+    IsDropped,
+    HoldsTheProgram,
+}
+
 struct OutputState {
     queue: VecDeque<Vec<u8>>,
     queued_bytes: usize,
+    acknowledged: Option<Acknowledged>,
     sender_count: usize,
     receiver_alive: bool,
     closed: bool,
@@ -295,26 +528,7 @@ struct OutputInner {
     /// `None` if the pair couldn't be created (fd exhaustion): the connection
     /// still works, paced by its socket read timeout.
     #[cfg(unix)]
-    wake: Option<OutputWake>,
-}
-
-/// Lets a producer interrupt the receiver's `poll(2)`, which can't wait on a
-/// condvar and the socket at once. Both ends are non-blocking and close-on-exec
-/// (pty children must not inherit them).
-#[cfg(unix)]
-struct OutputWake {
-    tx: std::os::unix::net::UnixStream,
-    rx: std::os::unix::net::UnixStream,
-}
-
-#[cfg(unix)]
-impl OutputWake {
-    fn new() -> Option<Self> {
-        let (tx, rx) = std::os::unix::net::UnixStream::pair().ok()?;
-        tx.set_nonblocking(true).ok()?;
-        rx.set_nonblocking(true).ok()?;
-        Some(OutputWake { tx, rx })
-    }
+    wake: Option<(Waker, Wakes)>,
 }
 
 impl OutputInner {
@@ -323,16 +537,23 @@ impl OutputInner {
     /// `park` times out only causes one spurious return from the next `park`.
     #[cfg(unix)]
     fn wake_parked(&self, state: &mut OutputState) {
-        use std::io::Write as _;
-        if std::mem::take(&mut state.parked)
-            && let Some(wake) = &self.wake
-        {
-            let _ = (&wake.tx).write(&[1]);
+        if std::mem::take(&mut state.parked) {
+            self.wake();
         }
     }
 
     #[cfg(not(unix))]
     fn wake_parked(&self, _state: &mut OutputState) {}
+
+    #[cfg(unix)]
+    fn wake(&self) {
+        if let Some((waker, _)) = &self.wake {
+            waker.wake();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wake(&self) {}
 }
 
 /// Producer endpoint registered by the application raw tap. Cloning is
@@ -356,7 +577,63 @@ impl AttachOutputSender {
         self.send_timeout(bytes, ATTACH_BACKPRESSURE_TIMEOUT)
     }
 
+    pub fn repaints(&self) -> u64 {
+        let state = self.inner.state.lock();
+        state.acknowledged.as_ref().map_or(0, |it| it.repaints)
+    }
+
+    pub fn send_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), AttachOutputError> {
+        self.enqueue(
+            Some(repaints),
+            BeyondTheLimit::IsDropped,
+            bytes,
+            ATTACH_BACKPRESSURE_TIMEOUT,
+        )
+    }
+
+    pub fn send_holding_the_program_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), AttachOutputError> {
+        self.enqueue(
+            Some(repaints),
+            BeyondTheLimit::HoldsTheProgram,
+            bytes,
+            ATTACH_BACKPRESSURE_TIMEOUT,
+        )
+    }
+
+    pub fn is_acknowledged(&self) -> bool {
+        self.inner.state.lock().acknowledged.is_some()
+    }
+
+    pub fn resume_after_seed(&self, seed_bytes: usize) -> Result<(), AttachOutputError> {
+        let mut state = self.inner.state.lock();
+        if state.closed || !state.receiver_alive {
+            return Err(AttachOutputError::Closed);
+        }
+        if let Some(acknowledged) = &mut state.acknowledged {
+            acknowledged.resume_after_seed(seed_bytes);
+        }
+        Ok(())
+    }
+
     pub fn send_timeout(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), AttachOutputError> {
+        self.enqueue(None, BeyondTheLimit::IsDropped, bytes, timeout)
+    }
+
+    fn enqueue(
+        &self,
+        taken_in_after: Option<u64>,
+        beyond_the_limit: BeyondTheLimit,
+        bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), AttachOutputError> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -371,7 +648,23 @@ impl AttachOutputSender {
             if state.closed || !state.receiver_alive {
                 return Err(AttachOutputError::Closed);
             }
-            if state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
+            let queued = state.queued_bytes as u64;
+            let mut may_wait = true;
+            if let Some(acknowledged) = &mut state.acknowledged {
+                if taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints) {
+                    return Ok(());
+                }
+                may_wait = beyond_the_limit == BeyondTheLimit::HoldsTheProgram;
+                let is_dropped = if may_wait {
+                    acknowledged.is_behind
+                } else {
+                    !acknowledged.admits(queued)
+                };
+                if is_dropped {
+                    return Ok(());
+                }
+            }
+            if !may_wait || state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
                 state.queued_bytes += bytes.len();
                 state.queue.push_back(bytes);
                 self.inner.readable.notify_one();
@@ -427,12 +720,12 @@ pub enum AttachOutputError {
     TimedOut,
 }
 
-pub(crate) struct AttachOutputReceiver {
+pub struct AttachOutputReceiver {
     inner: Arc<OutputInner>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttachTryRecvError {
+pub enum AttachTryRecvError {
     Empty,
     Closed,
 }
@@ -442,6 +735,9 @@ impl AttachOutputReceiver {
         let mut state = self.inner.state.lock();
         if let Some(bytes) = state.queue.pop_front() {
             state.queued_bytes -= bytes.len();
+            if let Some(acknowledged) = &mut state.acknowledged {
+                acknowledged.give(bytes.len());
+            }
             self.inner.writable.notify_all();
             return Ok(bytes);
         }
@@ -452,46 +748,96 @@ impl AttachOutputReceiver {
         }
     }
 
+    pub fn give_first_seed(&self, bytes: usize) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.give_seed(bytes);
+        }
+    }
+
+    pub fn acknowledge(&self, applied_bytes: u64) -> bool {
+        let mut state = self.inner.state.lock();
+        let Some(acknowledged) = &mut state.acknowledged else {
+            return false;
+        };
+        let valid = acknowledged.applied_bytes..=acknowledged.given_bytes;
+        if !valid.contains(&applied_bytes) {
+            return false;
+        }
+        acknowledged.applied_bytes = applied_bytes;
+        true
+    }
+
+    pub fn leave_behind(&self) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.is_behind = true;
+        }
+    }
+
+    pub fn repaint_due_in(&self, now: Instant) -> Option<Duration> {
+        let state = self.inner.state.lock();
+        let acknowledged = state.acknowledged.as_ref()?;
+        let is_due = acknowledged.is_behind
+            && state.queue.is_empty()
+            && acknowledged.unanswered() <= ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES;
+        is_due.then(|| {
+            (acknowledged.last_seed_at + ATTACH_REPAINT_INTERVAL).saturating_duration_since(now)
+        })
+    }
+
+    pub fn postpone_repaint(&self) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.last_seed_at = Instant::now();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn can_sleep(&self) -> bool {
+        self.inner.wake.is_some()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn lose_its_wakes(&mut self) {
+        Arc::get_mut(&mut self.inner).unwrap().wake = None;
+    }
+
+    #[cfg(unix)]
+    pub fn park_until_writable(&self, socket: std::os::fd::RawFd, timeout: Duration) -> bool {
+        let mut fd = libc::pollfd {
+            fd: socket,
+            events: libc::POLLIN | libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `fd` is one valid `pollfd` for the whole call.
+        let ready = unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as libc::c_int) };
+        ready < 0 || fd.revents & !libc::POLLOUT != 0
+    }
+
+    #[cfg(not(unix))]
+    pub fn park_until_writable(&self, _socket: (), _timeout: Duration) -> bool {
+        true
+    }
+
     /// Sleep until `socket` is readable or output is ready to drain, for at
     /// most `timeout`. Returns whether the socket should be read. Without a
     /// wake pair this returns `true` at once and the socket's read timeout
     /// paces the caller instead.
     #[cfg(unix)]
     pub fn park(&self, socket: std::os::fd::RawFd, timeout: Duration) -> bool {
-        use std::io::Read as _;
-        use std::os::fd::AsRawFd as _;
-
-        let Some(wake) = &self.inner.wake else {
+        let Some((_, wakes)) = &self.inner.wake else {
             return true;
         };
-        let timeout_ms = {
+        let until = {
             let mut state = self.inner.state.lock();
             if state.queue.is_empty() && !state.closed && state.sender_count != 0 {
                 state.parked = true;
-                timeout.as_millis() as libc::c_int
+                Instant::now().checked_add(timeout)
             } else {
-                0
+                Some(Instant::now())
             }
         };
-        let mut fds = [
-            libc::pollfd {
-                fd: socket,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.rx.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: `fds` is a valid array of two `pollfd`s for the whole call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        let is_readable = wakes.sleep(Some(socket), until);
         self.inner.state.lock().parked = false;
-        if fds[1].revents != 0 {
-            let _ = (&wake.rx).read(&mut [0u8; 8]);
-        }
-        ready < 0 || fds[0].revents != 0
+        is_readable
     }
 
     #[cfg(not(unix))]
@@ -510,10 +856,21 @@ impl Drop for AttachOutputReceiver {
 }
 
 pub(crate) fn output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
+    open_output_channel(None)
+}
+
+pub fn acknowledged_output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
+    open_output_channel(Some(Acknowledged::new(Instant::now())))
+}
+
+fn open_output_channel(
+    acknowledged: Option<Acknowledged>,
+) -> (AttachOutputSender, AttachOutputReceiver) {
     let inner = Arc::new(OutputInner {
         state: Mutex::new(OutputState {
             queue: VecDeque::new(),
             queued_bytes: 0,
+            acknowledged,
             sender_count: 1,
             receiver_alive: true,
             closed: false,
@@ -523,7 +880,7 @@ pub(crate) fn output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
         readable: Condvar::new(),
         writable: Condvar::new(),
         #[cfg(unix)]
-        wake: OutputWake::new(),
+        wake: wake_pair().ok(),
     });
     (
         AttachOutputSender {
@@ -624,6 +981,29 @@ mod tests {
             drop(peer);
             assert!(receiver.park(socket.as_raw_fd(), LONG));
         }
+
+        #[test]
+        fn whatever_ends_a_lease_ends_the_sleep_of_its_connection() {
+            type End = fn(&AttachRegistry);
+            let ends: [End; 3] = [
+                |registry| assert_eq!(registry.stop().len(), 1),
+                |registry| assert!(registry.take_over(7).is_ok()),
+                |registry| assert!(registry.release_pane(7).is_some()),
+            ];
+            for end in ends {
+                let registry = AttachRegistry::default();
+                let token = registry.reserve(7).unwrap().token;
+                let lease = registry.authenticate(token.as_bytes()).unwrap();
+                let (_sender, receiver) = output_channel();
+                let (_peer, socket) = UnixStream::pair().unwrap();
+                lease.wake_at_its_end(&receiver);
+                end(&registry);
+                let start = Instant::now();
+                assert!(!receiver.park(socket.as_raw_fd(), LONG));
+                assert!(start.elapsed() < LONG / 2);
+                assert!(!registry.is_active(lease.identity));
+            }
+        }
     }
 
     #[test]
@@ -633,7 +1013,7 @@ mod tests {
         let first = registry.reserve_at(7, now).unwrap();
         assert!(matches!(
             registry.reserve_at(7, now),
-            Err(ReserveError::Conflict)
+            Err(ReserveError::Conflict { .. })
         ));
 
         assert_eq!(first.token.len(), 64);
@@ -649,17 +1029,31 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_reservation_is_still_released_to_the_backend() {
+        let registry = AttachRegistry::default();
+        let now = Instant::now();
+        let expired = registry.reserve_at(7, now).unwrap().lease;
+        let released = registry.reserve_at(8, now).unwrap().lease;
+        assert!(registry.release(&released));
+        assert!(!registry.release(&released));
+
+        registry.reserve_at(9, now + ATTACH_TOKEN_TTL).unwrap();
+
+        assert!(registry.release(&expired));
+    }
+
+    #[test]
     fn current_lease_operation_rejects_expired_and_released_generations() {
         let registry = AttachRegistry::default();
         let current = registry.reserve(7).unwrap();
         assert_eq!(
-            registry.with_current_lease(current.identity, || "owned"),
+            registry.with_current_lease(current.lease.identity, || "owned"),
             Some("owned")
         );
 
-        assert!(registry.release_generation(current.identity));
+        assert!(registry.release_generation(current.lease.identity));
         assert_eq!(
-            registry.with_current_lease(current.identity, || "stale"),
+            registry.with_current_lease(current.lease.identity, || "stale"),
             None
         );
 
@@ -667,7 +1061,7 @@ mod tests {
             .reserve_at(8, Instant::now() - ATTACH_TOKEN_TTL)
             .unwrap();
         assert_eq!(
-            registry.with_current_lease(expired.identity, || "expired"),
+            registry.with_current_lease(expired.lease.identity, || "expired"),
             None
         );
     }
@@ -680,8 +1074,14 @@ mod tests {
             registry.authenticate(b"wrong"),
             Err(AuthenticateError::Invalid)
         );
-        assert!(matches!(registry.reserve(9), Err(ReserveError::Conflict)));
-        let identity = registry.authenticate(reservation.token.as_bytes()).unwrap();
+        assert!(matches!(
+            registry.reserve(9),
+            Err(ReserveError::Conflict { .. })
+        ));
+        let identity = registry
+            .authenticate(reservation.token.as_bytes())
+            .unwrap()
+            .identity;
         assert_eq!(
             registry.authenticate(reservation.token.as_bytes()),
             Err(AuthenticateError::Invalid)
@@ -693,13 +1093,66 @@ mod tests {
     fn stale_generation_cleanup_cannot_release_a_new_lease() {
         let registry = AttachRegistry::default();
         let first = registry.reserve(3).unwrap();
-        let first_id = registry.authenticate(first.token.as_bytes()).unwrap();
+        let first_id = registry
+            .authenticate(first.token.as_bytes())
+            .unwrap()
+            .identity;
         assert!(registry.release_generation(first_id));
 
         let second = registry.reserve(3).unwrap();
-        let second_id = registry.authenticate(second.token.as_bytes()).unwrap();
+        let second_id = registry
+            .authenticate(second.token.as_bytes())
+            .unwrap()
+            .identity;
         assert!(!registry.release_generation(first_id));
         assert!(registry.is_active(second_id));
+    }
+
+    #[test]
+    fn stopping_one_server_releases_its_leases_and_refuses_new_ones() {
+        let stopped = AttachRegistry::default();
+        let running = stopped.for_server(None);
+        let reserved = stopped.reserve(1).unwrap().lease.identity;
+        let active = stopped.reserve(2).unwrap();
+        let active = stopped
+            .authenticate(active.token.as_bytes())
+            .unwrap()
+            .identity;
+        let other = running.reserve(3).unwrap();
+
+        let mut released = stopped.stop();
+        released.sort_by_key(|identity| identity.pane);
+        assert_eq!(released, [reserved, active]);
+        assert!(!stopped.is_active(active));
+        assert!(matches!(
+            stopped.reserve(1),
+            Err(ReserveError::ServerStopped)
+        ));
+
+        assert!(running.reserve(1).is_ok());
+        assert!(running.reserve(2).is_ok());
+        assert_eq!(
+            running.authenticate(other.token.as_bytes()),
+            Ok(other.lease)
+        );
+    }
+
+    #[test]
+    fn a_lease_can_pass_to_another_server_while_its_operation_runs() {
+        let stopped = AttachRegistry::default();
+        let running = stopped.for_server(None);
+        let old = stopped.reserve(1).unwrap().lease.identity;
+
+        let mut new = None;
+        let late = stopped.with_current_lease(old, || {
+            assert_eq!(stopped.stop(), [old]);
+            new = Some(running.reserve(1).unwrap());
+        });
+
+        assert_eq!(late, None);
+        let new = new.unwrap();
+        assert!(new.lease.identity.generation > old.generation);
+        assert_eq!(running.authenticate(new.token.as_bytes()), Ok(new.lease));
     }
 
     #[test]
@@ -720,6 +1173,102 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_waits_for_room_where_text_is_dropped() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let send = |beyond_the_limit, bytes| {
+            let repaints = Some(sender.repaints());
+            sender.enqueue(repaints, beyond_the_limit, bytes, Duration::ZERO)
+        };
+        let over_the_limit = vec![1; ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize + 1];
+        send(BeyondTheLimit::HoldsTheProgram, over_the_limit.clone()).unwrap();
+        send(BeyondTheLimit::HoldsTheProgram, over_the_limit.clone()).unwrap();
+        send(BeyondTheLimit::IsDropped, vec![2]).unwrap();
+        send(BeyondTheLimit::HoldsTheProgram, vec![3]).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(over_the_limit.clone()));
+        assert_eq!(receiver.try_recv(), Ok(over_the_limit));
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+
+        sender.resume_after_seed(10).unwrap();
+        let fills_the_queue = vec![4; ATTACH_OUTPUT_CAPACITY_BYTES];
+        send(BeyondTheLimit::HoldsTheProgram, fills_the_queue).unwrap();
+        assert_eq!(
+            send(BeyondTheLimit::HoldsTheProgram, vec![5]),
+            Err(AttachOutputError::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_repaint_beside_a_picture_is_due_only_when_the_viewer_asks_for_it() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let is_due = || receiver.repaint_due_in(Instant::now()).is_some();
+        sender
+            .send_holding_the_program_unless_repainted_since(0, vec![1])
+            .unwrap();
+        assert_eq!(receiver.try_recv(), Ok(vec![1]));
+        assert!(!is_due());
+        receiver.leave_behind();
+        assert!(is_due());
+    }
+
+    fn channel_left_behind() -> (AttachOutputSender, AttachOutputReceiver) {
+        let (sender, receiver) = acknowledged_output_channel();
+        let over_the_limit = ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize + 1;
+        sender.send(vec![1; over_the_limit]).unwrap();
+        sender.send(vec![2]).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().len(), over_the_limit);
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+        (sender, receiver)
+    }
+
+    #[test]
+    fn output_that_a_seed_already_shows_is_not_sent_behind_it() {
+        let (sender, receiver) = channel_left_behind();
+        let before_the_seed = sender.repaints();
+        assert!(receiver.acknowledge(ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1));
+        sender.resume_after_seed(10).unwrap();
+
+        sender
+            .send_unless_repainted_since(before_the_seed, vec![3])
+            .unwrap();
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+        sender
+            .send_unless_repainted_since(sender.repaints(), vec![4])
+            .unwrap();
+        assert_eq!(receiver.try_recv(), Ok(vec![4]));
+    }
+
+    #[test]
+    fn output_that_a_large_seed_already_shows_asks_for_no_other_repaint() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let before_the_seed = sender.repaints();
+        let seed_bytes = ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1;
+        sender.resume_after_seed(seed_bytes as usize).unwrap();
+        sender
+            .send_unless_repainted_since(before_the_seed, vec![1])
+            .unwrap();
+        assert!(receiver.acknowledge(seed_bytes));
+        assert_eq!(receiver.repaint_due_in(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_repaint_is_due_when_little_is_unapplied_and_the_last_seed_is_old_enough() {
+        let (sender, receiver) = channel_left_behind();
+        let now = Instant::now();
+        assert_eq!(receiver.repaint_due_in(now), None);
+        let little_is_left =
+            ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1 - ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES;
+        assert!(receiver.acknowledge(little_is_left - 1));
+        assert_eq!(receiver.repaint_due_in(now), None);
+        assert!(receiver.acknowledge(little_is_left));
+        let wait = receiver.repaint_due_in(now).unwrap();
+        assert!(wait <= ATTACH_REPAINT_INTERVAL);
+        let later = now + ATTACH_REPAINT_INTERVAL;
+        assert_eq!(receiver.repaint_due_in(later), Some(Duration::ZERO));
+        sender.resume_after_seed(10).unwrap();
+        assert_eq!(receiver.repaint_due_in(later), None);
+    }
+
+    #[test]
     fn separate_registries_issue_distinct_process_generations() {
         let first = AttachRegistry::default();
         let second = AttachRegistry::default();
@@ -728,10 +1277,12 @@ mod tests {
 
         let first_identity = first
             .authenticate(first_reservation.token.as_bytes())
-            .unwrap();
+            .unwrap()
+            .identity;
         let second_identity = second
             .authenticate(second_reservation.token.as_bytes())
-            .unwrap();
+            .unwrap()
+            .identity;
 
         assert_ne!(first_identity.generation, second_identity.generation);
     }

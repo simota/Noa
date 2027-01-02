@@ -117,6 +117,47 @@ pub(crate) fn moved_tab_index(from: usize, count: usize, amount: isize, wrap: bo
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabStep<Id> {
+    pub(crate) tab: Id,
+    pub(crate) beside: Id,
+    pub(crate) after: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn unselected_tab_steps<Id: Copy>(
+    tabs: &[Id],
+    from: usize,
+    to: usize,
+    moved_is_selected: bool,
+) -> Vec<TabStep<Id>> {
+    let after = to > from;
+    if from == to {
+        Vec::new()
+    } else if !moved_is_selected {
+        vec![TabStep {
+            tab: tabs[from],
+            beside: tabs[to],
+            after,
+        }]
+    } else {
+        let passed: Vec<Id> = if after {
+            tabs[from + 1..=to].to_vec()
+        } else {
+            tabs[to..from].iter().rev().copied().collect()
+        };
+        passed
+            .into_iter()
+            .map(|tab| TabStep {
+                tab,
+                beside: tabs[from],
+                after: !after,
+            })
+            .collect()
+    }
+}
+
 /// Rewrite the slots `order` gives `group` (the group's ids, in their old
 /// order) to hold `group` in its new order `reordered`, leaving every other
 /// id where it is.
@@ -410,6 +451,7 @@ pub(crate) fn command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::NewTab
         | AppCommand::NewWindow
         | AppCommand::AttachRemote
+        | AppCommand::OpenRemoteDevices
         | AppCommand::ToggleCommandPalette
         | AppCommand::OpenThemePicker
         | AppCommand::OpenSettings
@@ -569,6 +611,7 @@ pub(crate) fn overview_command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::ComposePrompt
         | AppCommand::ReadOutput
         | AppCommand::AttachRemote
+        | AppCommand::OpenRemoteDevices
         | AppCommand::OpenThemePicker
         | AppCommand::OpenSettings
         | AppCommand::ToggleProcessMonitor

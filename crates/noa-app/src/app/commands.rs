@@ -3,6 +3,7 @@
 use super::overview::{OverviewCommandRoute, overview_command_route};
 use super::*;
 use crate::theme_settings::ThemeSettingsMode;
+use noa_remote::device::DeviceName;
 
 impl App {
     pub(in crate::app) fn command_is_enabled(
@@ -10,6 +11,9 @@ impl App {
         window_id: WindowId,
         command: AppCommand,
     ) -> bool {
+        if !command.works_in_a_mirror() && self.mirror_device(window_id).is_some() {
+            return false;
+        }
         match command {
             AppCommand::NewSplitLeft => self.can_create_split_in_window(window_id, Direction::Left),
             AppCommand::NewSplitRight => {
@@ -30,18 +34,7 @@ impl App {
     ) -> bool {
         self.windows
             .get(&window_id)
-            .and_then(|state| {
-                let rect = state.focused_surface()?.rect;
-                Some(
-                    can_create_split_in_direction(state.pane_count(), rect, direction)
-                        && can_add_pane_in_direction(
-                            &state.split_tree,
-                            state.focused_pane,
-                            direction,
-                        ),
-                )
-            })
-            .unwrap_or(false)
+            .is_some_and(|state| split_ops::can_split_pane(state, state.focused_pane, direction))
     }
 
     pub(super) fn handle_app_command(
@@ -67,6 +60,9 @@ impl App {
             }
         }
         if self.handle_copy_mode_before_app_command(command) {
+            return;
+        }
+        if command == AppCommand::Copy && self.copy_remote_device_fingerprint() {
             return;
         }
         // C1 (FM1): dispatching any command means leaving the palette. Close
@@ -111,6 +107,10 @@ impl App {
                 .and_then(|window_id| self.windows.get(&window_id))
                 .is_some_and(|state| state.is_float(state.focused_pane))
         {
+            return;
+        }
+        if self.route_in_mirror(command) {
+            self.reconcile_copy_mode_after_app_command();
             return;
         }
         match command {
@@ -191,8 +191,16 @@ impl App {
             AppCommand::SetTabTitle => self.open_tab_title_prompt(),
             AppCommand::NextTab => self.select_next_tab(),
             AppCommand::PrevTab => self.select_previous_tab(),
-            AppCommand::MoveTabToNewWindow => self.move_tab_to_new_window(event_loop),
-            AppCommand::MoveTab(amount) => self.move_tab(amount),
+            AppCommand::MoveTabToNewWindow => {
+                if let Some(window_id) = self.focused {
+                    self.move_tab_to_new_window(event_loop, window_id, HostFocus::Follows);
+                }
+            }
+            AppCommand::MoveTab(amount) => {
+                if let Some(window_id) = self.focused {
+                    self.move_tab(window_id, amount, HostFocus::Follows);
+                }
+            }
             AppCommand::Copy => {
                 if !self.copy_search_prompt_query()
                     && !self.copy_theme_settings_background_image_to_clipboard()
@@ -210,6 +218,7 @@ impl App {
                 }
             }
             AppCommand::AttachRemote => self.begin_attach_remote(),
+            AppCommand::OpenRemoteDevices => self.open_remote_devices(),
             AppCommand::SendSelectionToPane => self.open_send_selection_picker(),
             AppCommand::ExportScrollback => self.export_scrollback_to_temp_file(),
             AppCommand::DiscardRestoredHistory => self.discard_focused_pane_record(),
@@ -422,9 +431,24 @@ impl App {
     /// it could not start, or why it exited unsuccessfully, is shown as a
     /// toast: the program is a separate process whose stderr nobody sees.
     fn open_helper_program(&mut self, helper: crate::helper_program::HelperProgram) {
+        if helper.bundled == crate::helper_program::WEB_PREVIEW.bundled
+            && let Some(window_id) = self.focused
+            && let Some(device) = self.mirror_device(window_id).cloned()
+        {
+            return self.open_web_preview_of(&device, window_id);
+        }
         let cwd = self.focused_pane_cwd();
         let args = crate::helper_program::launch_args(helper, cwd.as_deref());
         self.open_helper_program_with_args(helper, args);
+    }
+
+    fn open_web_preview_of(&mut self, device: &DeviceName, window_id: WindowId) {
+        let directory = self.focused_directory_on_host(window_id);
+        if let Err(why) = self.remote_viewer.open_web_preview(device, directory) {
+            self.show_error_toast(format!(
+                "Web Preview of {device} could not be opened: {why}"
+            ));
+        }
     }
 
     fn open_helper_program_with_args(
@@ -479,6 +503,14 @@ impl App {
     /// A failure message in the focused window (else any window), in the
     /// danger tone and announced (OVL-1).
     pub(super) fn show_error_toast(&mut self, text: String) {
+        self.show_toast(text, ToastKind::Error);
+    }
+
+    pub(super) fn show_notice_toast(&mut self, text: String) {
+        self.show_toast(text, ToastKind::Notice);
+    }
+
+    pub(super) fn show_toast(&mut self, text: String, kind: ToastKind) {
         let window_id = self
             .focused
             .filter(|id| self.windows.contains_key(id))
@@ -489,7 +521,7 @@ impl App {
         state.resize_overlay = Some(Toast {
             text,
             until: Instant::now() + NOTICE_TOAST_DURATION,
-            kind: ToastKind::Error,
+            kind,
         });
         state.window.request_redraw();
     }
@@ -523,5 +555,42 @@ mod tests {
         assert!(!should_dismiss_remote_ui(AppCommand::NewTab, true));
         assert!(should_dismiss_remote_ui(AppCommand::NewTab, false));
         assert!(!should_dismiss_remote_ui(AppCommand::AttachRemote, false));
+    }
+
+    #[test]
+    fn a_web_preview_in_a_mirror_never_opens_as_one_of_this_machine() {
+        let (source, _) = include_str!("commands.rs")
+            .split_once("#[cfg(test)]")
+            .unwrap();
+        let in_function = |name: &str| {
+            let body = &source[source.find(name).expect(name)..];
+            &body[..body.find("\n    }\n").expect(name)]
+        };
+        let dispatch = in_function("fn handle_app_command(");
+        assert!(dispatch.contains(
+            "AppCommand::OpenWebPreview => {
+                self.open_helper_program(crate::helper_program::WEB_PREVIEW)
+            }"
+        ));
+        let opens = in_function("fn open_helper_program(");
+        let (_, after_the_signature) = opens.split_once(" {\n").unwrap();
+        assert!(after_the_signature.starts_with(
+            "        if helper.bundled == crate::helper_program::WEB_PREVIEW.bundled
+            && let Some(window_id) = self.focused
+            && let Some(device) = self.mirror_device(window_id).cloned()
+        {
+            return self.open_web_preview_of(&device, window_id);
+        }
+"
+        ));
+        assert!(!in_function("fn open_web_preview_of(").contains("open_helper_program"));
+        assert_eq!(source.matches("helper_program::WEB_PREVIEW").count(), 2);
+    }
+
+    #[test]
+    fn a_command_that_opens_the_title_prompt_closes_remote_devices_first() {
+        for command in [AppCommand::SetTabTitle, AppCommand::RenameSession] {
+            assert!(should_dismiss_remote_ui(command, false), "{command:?}");
+        }
     }
 }

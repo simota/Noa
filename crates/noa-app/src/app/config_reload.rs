@@ -351,6 +351,8 @@ impl App {
         if server_restart == ServerRestartAction::Restart {
             self.restart_ipc_server();
         }
+        self.follow_remote_host_settings();
+        self.follow_remote_viewer_settings();
         if palette_entries_changed {
             let (entries, diagnostics) = crate::command_palette::resolve_palette_entries(
                 &self.config.command_palette_entries,
@@ -611,6 +613,7 @@ impl App {
                     .set_base_colors(default_fg, default_bg, cursor, palette);
             }
         }
+        self.tell_hosts_the_colors();
         self.refresh_macos_window_backgrounds();
     }
 
@@ -1262,6 +1265,50 @@ mod tests {
         assert!(scrollbar_inputs_changed(&never, &base));
         assert!(!scrollbar_inputs_changed(&base, &speed));
         assert!(!theme_inputs_changed(&base, &never));
+    }
+
+    #[test]
+    fn reloaded_config_carries_the_remote_keys_without_a_server_restart() {
+        let dir = temp_config_path("remote-keys");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config");
+        let load = || {
+            let (startup, diagnostics) = noa_config::load_startup_config_from(
+                &path,
+                &path.with_extension("toml"),
+                noa_config::ConfigOverrides::default(),
+            )
+            .unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            AppConfig::from_startup(startup, false, noa_config::ConfigOverrides::default())
+        };
+        fs::write(&path, "").unwrap();
+        let before = load();
+        fs::write(
+            &path,
+            "remote-hub = noa@hub.example:443\nremote-name = home-mini\nremote-host = true\n",
+        )
+        .unwrap();
+        let after = load();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(before.remote_hub, None);
+        assert_eq!(before.remote_name, None);
+        assert!(!before.remote_host);
+        assert_eq!(
+            after.remote_hub,
+            noa_config::RemoteHub::parse("noa@hub.example:443")
+        );
+        assert_eq!(
+            after.remote_name,
+            noa_config::RemoteName::parse("home-mini")
+        );
+        assert!(after.remote_name.is_some());
+        assert!(after.remote_host);
+        assert_eq!(
+            decide_server_restart(&before, &after),
+            ServerRestartAction::None
+        );
     }
 
     #[test]

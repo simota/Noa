@@ -76,6 +76,8 @@ pub(crate) struct MacosMenu {
     close_items: [MenuItem; 2],
     /// Whether the ⌘W items say "Close Pane" now.
     close_targets_pane: std::cell::Cell<bool>,
+    not_in_a_mirror: Vec<MenuItem>,
+    in_a_mirror: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -394,6 +396,12 @@ impl MacosMenu {
                     true,
                     None,
                 ),
+                &MenuItem::with_id(
+                    AppCommand::OpenRemoteDevices.menu_id(),
+                    "Remote Devices\u{2026}",
+                    true,
+                    None,
+                ),
                 &open_theme_picker,
                 &quick_terminal,
                 &scratch_terminal,
@@ -513,6 +521,15 @@ impl MacosMenu {
             &separator_three,
             &quit,
         ])?;
+        let not_in_a_mirror = [&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu]
+            .into_iter()
+            .flat_map(Submenu::items)
+            .filter_map(|item| item.as_menuitem().cloned())
+            .filter(|item| {
+                AppCommand::from_menu_id(item.id().as_ref())
+                    .is_some_and(|command| !command.works_in_a_mirror())
+            })
+            .collect();
         menu.append_items(&[
             &app_menu,
             &file_menu,
@@ -552,7 +569,17 @@ impl MacosMenu {
             ember,
             close_items: [close_tab, file_close_tab],
             close_targets_pane: std::cell::Cell::new(false),
+            not_in_a_mirror,
+            in_a_mirror: std::cell::Cell::new(false),
         })
+    }
+
+    pub(crate) fn set_in_a_mirror(&self, in_a_mirror: bool) {
+        if self.in_a_mirror.replace(in_a_mirror) != in_a_mirror {
+            for item in &self.not_in_a_mirror {
+                item.set_enabled(!in_a_mirror);
+            }
+        }
     }
 
     /// Name what ⌘W closes: "Close Pane" while the focused tab is split,

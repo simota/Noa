@@ -24,12 +24,14 @@ use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::client::Link;
 use web_preview::frame::Rgba;
+use web_preview::host_noa;
 use web_preview::paths;
 
 use ui::mobile::MobilePreview;
+use ui::panel::FarHost;
 use ui::{CAN_SHOW_PAGES, Demo, MIN_WINDOW, WebPreview};
 
-const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback|missing|failed] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
+const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --far=SOCKET --host=NAME\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback|missing|failed] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\n--far shows the session of another Mac, NAME, through the unix socket SOCKET, behind which `web-preview-control bridge --dir=PATH` runs there.\nNOA_WEB_PREVIEW_HOST_NOA then names the JSON file that says how to reach the Noa of NAME, {\"version\":1,\"socket\":SOCKET or null,\"token\":TOKEN or null}, both null while the line is down; pictures, files and agent panes go through it.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const LARGEST_SIZE: (u32, u32) = (3840, 2160);
 const SNAPSHOT_SCALE: f32 = 2.0;
@@ -38,6 +40,8 @@ const SNAPSHOT_SCALE: f32 = 2.0;
 struct Args {
     mobile: bool,
     repo: Option<PathBuf>,
+    far: Option<PathBuf>,
+    host: Option<String>,
     demo: Option<Demo>,
     snapshot: Option<PathBuf>,
     size: (u32, u32),
@@ -65,6 +69,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         mobile: false,
         repo: None,
+        far: None,
+        host: None,
         demo: None,
         snapshot: None,
         size: DEFAULT_SIZE,
@@ -78,6 +84,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             parsed.mobile = true;
         } else if let Some(repo) = arg.strip_prefix("--repo=") {
             parsed.repo = Some(PathBuf::from(repo));
+        } else if let Some(socket) = arg.strip_prefix("--far=") {
+            parsed.far = Some(PathBuf::from(socket));
+        } else if let Some(host) = arg.strip_prefix("--host=") {
+            parsed.host = Some(host.trim().to_owned());
         } else if arg == "--demo" {
             parsed.demo = Some(Demo::Preview);
         } else if let Some(name) = arg.strip_prefix("--demo=") {
@@ -120,6 +130,19 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     {
         return Err("--repo cannot be empty".into());
     }
+    if parsed.far.is_some() && (parsed.repo.is_some() || parsed.demo.is_some() || parsed.mobile) {
+        return Err("--far cannot be combined with --repo, --demo or --mobile".into());
+    }
+    if parsed.far.is_some() != parsed.host.is_some() {
+        return Err("--far and --host are given together".into());
+    }
+    let is_empty = |path: &PathBuf| path.as_os_str().is_empty();
+    if parsed.far.as_ref().is_some_and(is_empty) {
+        return Err("--far cannot be empty".into());
+    }
+    if parsed.host.as_ref().is_some_and(String::is_empty) {
+        return Err("--host cannot be empty".into());
+    }
     parsed.script.needs_snapshot(keys::Shot {
         snapshot: parsed.snapshot.is_some(),
         demo: parsed.demo.is_some(),
@@ -144,7 +167,10 @@ fn main() -> Result<(), String> {
         false => ui::SCREEN_NAME,
     };
     let options = AppOptions {
-        title: format!("Noa · {name}"),
+        title: match &args.host {
+            Some(host) => ui::title_with(host),
+            None => format!("Noa · {name}"),
+        },
         size: (f64::from(args.size.0), f64::from(args.size.1)),
         min_size: Some(MIN_WINDOW),
         ..AppOptions::new(format!("Noa {name}"))
@@ -167,6 +193,18 @@ fn main() -> Result<(), String> {
                 .run()
                 .map_err(|e| e.to_string()),
         };
+    }
+    if let (Some(socket), Some(host)) = (args.far, args.host) {
+        return App::new(options, move |setup| {
+            let waker = setup.waker.clone();
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
+            let link = Box::new(Link::far(socket, wake.clone()));
+            let noa = std::env::var_os(host_noa::VARIABLE).filter(|file| !file.is_empty());
+            let host = FarHost::reached_by(host, noa.map(PathBuf::from));
+            Box::new(WebPreview::far(host, link, CAN_SHOW_PAGES, wake))
+        })
+        .run()
+        .map_err(|e| e.to_string());
     }
     let directory = match args.repo {
         Some(directory) => directory,
@@ -257,6 +295,27 @@ mod tests {
         assert!(args(&["--repo=.", "--demo"]).is_err());
         assert!(args(&["repo"]).is_err());
         assert!(args(&["--help"]).unwrap().help);
+    }
+
+    #[test]
+    fn a_far_window_needs_its_host_and_goes_with_nothing_local() {
+        let far = args(&["--far=/run/far.sock", "--host=studio"]).unwrap();
+        assert_eq!(far.far, Some(PathBuf::from("/run/far.sock")));
+        assert_eq!(far.host.as_deref(), Some("studio"));
+        for refused in [
+            &["--far=/run/far.sock"][..],
+            &["--host=studio"],
+            &["--far=", "--host=studio"],
+            &["--far=/run/far.sock", "--host="],
+            &["--far=/run/far.sock", "--host= "],
+            &["--far=/run/far.sock", "--host=studio", "--repo=."],
+            &["--far=/run/far.sock", "--host=studio", "--demo"],
+            &["--far=/run/far.sock", "--host=studio", "--mobile"],
+            &["--repo=.", "--host=studio"],
+            &["--far=/run/far.sock", "--host=studio", "--snapshot=x.png"],
+        ] {
+            assert!(args(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

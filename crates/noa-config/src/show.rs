@@ -144,6 +144,9 @@ pub fn show_config(config: &StartupConfig) -> String {
         client_remote,
         client_token,
         client_token_file,
+        remote_hub,
+        remote_name,
+        remote_host,
         launch,
         selection_word_chars,
     } = config;
@@ -339,6 +342,9 @@ pub fn show_config(config: &StartupConfig) -> String {
             .as_deref()
             .map_or_else(String::new, path_value),
     );
+    out.optional("remote-hub", remote_hub.as_ref());
+    out.optional("remote-name", remote_name.as_ref());
+    out.line("remote-host", remote_host);
     out.0
 }
 
@@ -636,6 +642,9 @@ mod tests {
         ("quick-terminal-position", "left"),
         ("quick-terminal-screen", "main"),
         ("quick-terminal-size", "50%,300px"),
+        ("remote-host", "true"),
+        ("remote-hub", "noa@[2001:db8::1]:22"),
+        ("remote-name", "home-mini"),
         ("resize-overlay", "never"),
         ("right-click-action", "copy-or-paste"),
         ("scratch-terminal-key", "cmd+shift+y"),
@@ -897,6 +906,9 @@ mod tests {
         assert!(output.contains("client-remote = \n"));
         assert!(output.contains("client-token = \n"));
         assert!(output.contains("client-token-file = \n"));
+        assert!(output.contains("remote-hub = \n"));
+        assert!(output.contains("remote-name = \n"));
+        assert!(output.contains("remote-host = false\n"));
         assert!(
             output.lines().all(|line| line.contains(" = ")),
             "every line must be `key = value`"
@@ -952,6 +964,20 @@ mod tests {
         assert!(output.contains("client-token = <redacted>\n"));
         assert!(output.contains("client-token-file = /tmp/client-token\n"));
         assert!(!output.contains("client-secret-literal"));
+    }
+
+    #[test]
+    fn show_config_renders_remote_keys() {
+        for hub in ["hub.example", "noa@hub.example:443", "noa@[2001:db8::1]:22"] {
+            let (config, diagnostics) = resolve(&format!(
+                "remote-hub = {hub}\nremote-name = home-mini\nremote-host = true\n"
+            ));
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let output = show_config(&config);
+            assert!(output.contains(&format!("remote-hub = {hub}\n")));
+            assert!(output.contains("remote-name = home-mini\n"));
+            assert!(output.contains("remote-host = true\n"));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! as a pane. `WindowState::floats` holds its geometry; the split tree never
 //! names it.
 
+use super::mirror_windows::HostOrder;
 use super::*;
 use crate::commands::FloatAction;
 use crate::floating::{
@@ -305,8 +306,9 @@ pub(super) fn chrome_press_flag(event: ChromePressEvent) -> bool {
     event == ChromePressEvent::PressConsumed
 }
 
-/// Whether a pane is reachable over IPC: listed, pushed to output
-/// subscribers and attachable.
+/// Whether `noa.listPanels` and `noa.output` show a pane. Every local pane
+/// can be read and attached to, as `noa.windows.list` names them all
+/// (`docs/specs/remote-control.md` §5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IpcExposure {
     Listed,
@@ -641,7 +643,7 @@ fn strip_bytes(
 }
 
 impl App {
-    fn window_float_geometry(&self, window_id: WindowId) -> Option<FloatGeometry> {
+    pub(super) fn window_float_geometry(&self, window_id: WindowId) -> Option<FloatGeometry> {
         let state = self.windows.get(&window_id)?;
         let metrics = self
             .gpu
@@ -828,7 +830,7 @@ impl App {
                         let stowed = state.floats.get(id).is_some_and(|float| float.is_stowed());
                         match focus_back(id, stowed, state.split_focus()) {
                             FocusBack::Collapse(id) => {
-                                self.toggle_float_collapse(window_id, id);
+                                self.toggle_float_collapse(window_id, id, HostFocus::Follows);
                                 return;
                             }
                             FocusBack::Focus(split) => Some(split),
@@ -858,7 +860,9 @@ impl App {
                     return;
                 };
                 match action {
-                    FloatAction::ToggleCollapse => self.toggle_float_collapse(window_id, target),
+                    FloatAction::ToggleCollapse => {
+                        self.toggle_float_collapse(window_id, target, HostFocus::Follows)
+                    }
                     FloatAction::ToggleMaximize => self.toggle_float_maximize(window_id, target),
                     _ => self.cycle_float_anchor(window_id, target),
                 }
@@ -877,6 +881,10 @@ impl App {
         }
     }
 
+    fn float_on_host(&mut self, window_id: WindowId, pane: PaneId, action: FloatAction) -> bool {
+        self.order_from_host(window_id, Some(pane), HostOrder::Float(action))
+    }
+
     /// REQ-001: a float on the tab's return pane.
     pub(super) fn new_float(&mut self, window_id: WindowId) {
         let Some(anchor_pane) = self
@@ -886,6 +894,9 @@ impl App {
         else {
             return;
         };
+        if self.float_on_host(window_id, anchor_pane, FloatAction::New) {
+            return;
+        }
         let full = self.windows.get(&window_id).is_some_and(|state| {
             state.floats.count_on(FloatAnchor::Pane(anchor_pane)) >= MAX_PER_ANCHOR
         });
@@ -915,6 +926,9 @@ impl App {
         // REQ-021: the disposable windows hold no floats.
         if self.is_scratch_terminal_window(window_id) || self.is_quick_terminal_window(window_id) {
             return Err("this window holds no floats".to_string());
+        }
+        if self.refuse_in_mirror(window_id) {
+            return Err("this window belongs to another device".to_string());
         }
         let not_ready = || "the window is not ready".to_string();
         let geometry = self
@@ -996,26 +1010,39 @@ impl App {
     }
 
     /// REQ-009.
-    pub(super) fn toggle_float_collapse(&mut self, window_id: WindowId, id: PaneId) {
+    pub(super) fn toggle_float_collapse(
+        &mut self,
+        window_id: WindowId,
+        id: PaneId,
+        focus: HostFocus,
+    ) {
+        if self.float_on_host(window_id, id, FloatAction::ToggleCollapse) {
+            return;
+        }
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        let was_focused = state.focused_pane == id;
-        let return_pane = state.split_focus();
-        match state.floats.toggle_collapse(id) {
-            Some(FloatState::Collapsed) => {
-                if was_focused {
-                    self.focus_pane(window_id, return_pane);
-                }
-            }
-            Some(_) => self.focus_pane(window_id, id),
-            None => return,
+        let focused = state.focused_pane;
+        let split_focus = state.split_focus();
+        let Some(now) = state.floats.toggle_collapse(id) else {
+            return;
+        };
+        let focused_is_collapsed = state
+            .floats
+            .get(focused)
+            .is_some_and(|float| float.state == FloatState::Collapsed);
+        let next = focus.after_float_toggle(id, now, focused, focused_is_collapsed, split_focus);
+        if let Some(next) = next {
+            self.focus_pane(window_id, next);
         }
         self.after_float_change(window_id);
     }
 
     /// REQ-010.
     pub(super) fn toggle_float_maximize(&mut self, window_id: WindowId, id: PaneId) {
+        if self.float_on_host(window_id, id, FloatAction::ToggleMaximize) {
+            return;
+        }
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -1028,20 +1055,32 @@ impl App {
 
     /// REQ-006.
     pub(super) fn cycle_float_anchor(&mut self, window_id: WindowId, id: PaneId) {
-        let Some(geometry) = self.window_float_geometry(window_id) else {
+        if self.float_on_host(window_id, id, FloatAction::CycleAnchor) {
             return;
+        }
+        if self.try_cycle_float_anchor(window_id, id).is_err() {
+            self.show_float_limit_toast(window_id);
+        }
+    }
+
+    pub(super) fn try_cycle_float_anchor(
+        &mut self,
+        window_id: WindowId,
+        id: PaneId,
+    ) -> Result<(), crate::floating::AnchorFull> {
+        let Some(geometry) = self.window_float_geometry(window_id) else {
+            return Ok(());
         };
         let Some(state) = self.windows.get_mut(&window_id) else {
-            return;
+            return Ok(());
         };
-        match state
+        let cycled = state
             .floats
-            .cycle_anchor(id, &geometry.layout(), geometry.metrics)
-        {
-            Ok(Some(_)) => self.after_float_change(window_id),
-            Ok(None) => {}
-            Err(_) => self.show_float_limit_toast(window_id),
+            .cycle_anchor(id, &geometry.layout(), geometry.metrics)?;
+        if cycled.is_some() {
+            self.after_float_change(window_id);
         }
+        Ok(())
     }
 
     /// Tear a float down: first the worker floats it orchestrates, in any
@@ -1262,6 +1301,9 @@ impl App {
             return FloatPress::Miss;
         };
         let begin_drag = |app: &mut Self, kind: FloatDragKind| {
+            if app.mirror_device(window_id).is_some() {
+                return;
+            }
             if let Some(state) = app.windows.get_mut(&window_id) {
                 state.float_drag = state.floats.begin_drag(
                     hit.id,
@@ -1290,7 +1332,7 @@ impl App {
                     double
                 });
                 if double {
-                    self.toggle_float_collapse(window_id, hit.id);
+                    self.toggle_float_collapse(window_id, hit.id, HostFocus::Follows);
                     return FloatPress::Consumed;
                 }
                 let collapsed = self.windows.get(&window_id).is_some_and(|state| {
@@ -1312,7 +1354,7 @@ impl App {
                 self.request_close_pane(event_loop, window_id, hit.id);
             }
             FloatHitPart::Button(StripButton::Collapse) => {
-                self.toggle_float_collapse(window_id, hit.id);
+                self.toggle_float_collapse(window_id, hit.id, HostFocus::Follows);
             }
             FloatHitPart::Button(StripButton::Maximize) => {
                 self.toggle_float_maximize(window_id, hit.id);
@@ -1431,17 +1473,18 @@ impl App {
                 surface.last_mouse_pixel = None;
                 surface.reported_cell = None;
                 surface.reported_pixel = None;
-                surfaces.push((*id, surface));
+                surfaces.push((*id, surface, source_state.operating_side.give_hold(*id)));
             }
         }
         let Some(dest_state) = self.windows.get_mut(&dest_window) else {
-            for (_, mut surface) in surfaces {
+            for (_, mut surface, _) in surfaces {
                 surface.shutdown();
             }
             return;
         };
-        for (id, surface) in surfaces {
+        for (id, surface, hold) in surfaces {
             dest_state.surfaces.insert(id, surface);
+            dest_state.operating_side.take_hold(id, hold);
             dest_state.renderer.invalidate_pane(render_pane_id(id));
         }
         dest_state.floats.adopt(floats);
@@ -1760,14 +1803,21 @@ impl App {
     /// expand a collapsed float. A float its anchor is too small to show
     /// leaves focus on that anchor's split pane.
     pub(super) fn reveal_float(&mut self, window_id: WindowId, id: PaneId) {
-        let Some(state) = self.windows.get_mut(&window_id) else {
-            return;
-        };
-        let Some(float) = state.floats.get(id) else {
+        let Some(float) = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.floats.get(id))
+        else {
             return;
         };
         let anchor = float.anchor;
         let collapsed = float.state == FloatState::Collapsed;
+        if collapsed && self.refuse_in_mirror(window_id) {
+            return;
+        }
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
         // A reveal is an implicit zoom change, so it is instant
         // (split-zoom-animation): it ends a tween in flight too, or
         // pane-anchored floats would still read as hidden below and focus

@@ -45,6 +45,7 @@ impl Screen {
         }
 
         let evicted = self.scrollback.prepend_rows(&rows);
+        self.start_new_history_space();
         self.rows_evicted = self.rows_evicted.saturating_add(evicted);
         for placement in &mut self.kitty_placements {
             placement.anchor_abs_row = placement.anchor_abs_row.saturating_add(inserted);
@@ -67,7 +68,7 @@ impl Screen {
     /// a narrower window does not restore with its old soft-wraps frozen in.
     /// Returns the number of rows actually inserted.
     pub(crate) fn prepend_row_history(&mut self, rows: Vec<Row>) -> usize {
-        if rows.is_empty() || !self.scrollback_enabled || self.cols == 0 {
+        if rows.is_empty() || self.history_row_limit() == 0 {
             return 0;
         }
         let rows = crate::snapshot::rewrap(rows, self.cols);
@@ -77,6 +78,7 @@ impl Screen {
         }
 
         let evicted = self.scrollback.prepend_rows(&rows);
+        self.start_new_history_space();
         self.rows_evicted = self.rows_evicted.saturating_add(evicted);
         for placement in &mut self.kitty_placements {
             placement.anchor_abs_row = placement.anchor_abs_row.saturating_add(inserted);
@@ -109,13 +111,72 @@ impl Screen {
             .filter_map(|y| self.scrollback.row(y))
             .collect();
         self.scrollback.clear();
-        self.scrollback.prepend_rows(&survivors);
-        self.rows_evicted = self.rows_evicted.saturating_add(dropped);
+        let evicted = self.scrollback.prepend_rows(&survivors);
+        self.rows_evicted = self.rows_evicted.saturating_add(dropped + evicted);
         self.selection = None;
         self.search.clear();
         self.scroll_shift = 0;
         self.clamp_viewport();
         dropped
+    }
+
+    pub(crate) fn history_row_limit(&self) -> usize {
+        self.scrollback.row_limit(self.cols)
+    }
+
+    pub(crate) fn history_rows_before(&self, end: usize, max_bytes: usize) -> Vec<Row> {
+        let end = end.min(self.live_area_abs_top());
+        let mut rows = Vec::new();
+        let mut spent = 0;
+        let retained = (0..end.saturating_sub(self.rows_evicted)).rev();
+        for y in retained.take(crate::snapshot::MAX_HISTORY_PAGE_ROWS) {
+            let Some(mut row) = self.scrollback.row(y) else {
+                break;
+            };
+            spent += crate::snapshot::encoded_row_size(&row);
+            if spent > max_bytes && !rows.is_empty() {
+                break;
+            }
+            crate::snapshot::free_trailing_blanks(&mut row);
+            rows.push(row);
+        }
+        rows.reverse();
+        rows
+    }
+
+    pub(crate) fn replace_history_before(&mut self, end: usize, rows: Vec<Row>) -> usize {
+        let replaced = end - self.rows_evicted;
+        let inserted = self.scrollback.replace_rows_before(replaced, &rows);
+
+        self.start_new_history_space();
+        if [self.copy_mode_cursor, self.copy_mode_anchor]
+            .into_iter()
+            .flatten()
+            .any(|point| point.y < replaced)
+        {
+            self.invalidate_coordinate_space();
+        }
+        self.retain_kitty_placements(|p| {
+            if p.is_virtual {
+                p.anchor_abs_row = p.anchor_abs_row.max(end);
+            }
+            p.anchor_abs_row >= end
+        });
+        self.note_scrollback_evictions(replaced);
+        self.shift_tracked_points_down_from(0, rows.len());
+        for placement in &mut self.kitty_placements {
+            placement.anchor_abs_row += rows.len();
+        }
+        self.note_scrollback_evictions(rows.len() - inserted);
+        self.scroll_shift = 0;
+
+        let query = self.search.query().to_owned();
+        self.search.clear();
+        let matches = self.compute_search_matches(&query);
+        let anchor = self.search_anchor();
+        self.search.set_query(query, matches, anchor);
+
+        inserted
     }
 
     fn plain_text_rows(text: &str, cols: u16) -> Vec<Row> {

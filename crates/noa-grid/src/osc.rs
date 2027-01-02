@@ -96,6 +96,14 @@ impl Default for TerminalColors {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerColors {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub palette: Box<[Rgb; 256]>,
+}
+
 impl TerminalColors {
     pub fn base_default_fg(&self) -> Rgb {
         self.base_fg
@@ -185,21 +193,28 @@ impl TerminalColors {
         self.cursor = None;
     }
 
-    fn query_palette(&self, index: u8) -> Rgb {
-        self.palette(index)
-            .unwrap_or_else(|| self.base_palette(index))
+    fn query_palette(&self, index: u8, answers: Option<&AnswerColors>) -> Rgb {
+        self.palette(index).unwrap_or_else(|| {
+            answers.map_or_else(
+                || self.base_palette(index),
+                |answers| answers.palette[usize::from(index)],
+            )
+        })
     }
 
-    fn query_default_fg(&self) -> Rgb {
-        self.default_fg.unwrap_or(self.base_fg)
+    fn query_default_fg(&self, answers: Option<&AnswerColors>) -> Rgb {
+        let base = answers.map_or(self.base_fg, |answers| answers.foreground);
+        self.default_fg.unwrap_or(base)
     }
 
-    fn query_default_bg(&self) -> Rgb {
-        self.default_bg.unwrap_or(self.base_bg)
+    pub(crate) fn query_default_bg(&self, answers: Option<&AnswerColors>) -> Rgb {
+        let base = answers.map_or(self.base_bg, |answers| answers.background);
+        self.default_bg.unwrap_or(base)
     }
 
-    fn query_cursor(&self) -> Rgb {
-        self.cursor.unwrap_or(self.base_cursor)
+    fn query_cursor(&self, answers: Option<&AnswerColors>) -> Rgb {
+        let base = answers.map_or(self.base_cursor, |answers| answers.cursor);
+        self.cursor.unwrap_or(base)
     }
 }
 
@@ -217,6 +232,7 @@ enum ColorSlot {
 pub(crate) fn handle_color_osc(
     data: &[u8],
     colors: &mut TerminalColors,
+    answers: Option<&AnswerColors>,
     pending_writes: &mut Vec<u8>,
 ) -> bool {
     if data.len() > MAX_COLOR_OSC_BYTES || !data.iter().all(|b| (0x20..=0x7e).contains(b)) {
@@ -230,19 +246,19 @@ pub(crate) fn handle_color_osc(
 
     match code {
         b"4" => {
-            handle_palette(params, colors, pending_writes);
+            handle_palette(params, colors, answers, pending_writes);
             true
         }
         b"10" => {
-            handle_single_color(b"10", params, colors, pending_writes);
+            handle_single_color(b"10", params, colors, answers, pending_writes);
             true
         }
         b"11" => {
-            handle_single_color(b"11", params, colors, pending_writes);
+            handle_single_color(b"11", params, colors, answers, pending_writes);
             true
         }
         b"12" => {
-            handle_single_color(b"12", params, colors, pending_writes);
+            handle_single_color(b"12", params, colors, answers, pending_writes);
             true
         }
         b"104" => {
@@ -1026,6 +1042,11 @@ pub fn local_file_uri_path(uri: &str) -> Option<String> {
     host_is_local(host).then_some(path)
 }
 
+pub fn file_uri_path_on(uri: &str, hostname: &str) -> Option<String> {
+    let (host, path) = parse_file_uri_path(uri)?;
+    hostname_matches_local(host, hostname).then_some(path)
+}
+
 fn parse_file_uri_path(uri: &str) -> Option<(&str, String)> {
     let rest = uri.strip_prefix("file://")?;
     let path_start = rest.find('/')?;
@@ -1265,7 +1286,12 @@ fn push_decoded_quartet(q: &[u8; 4], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn handle_palette(params: &[&[u8]], colors: &mut TerminalColors, pending_writes: &mut Vec<u8>) {
+fn handle_palette(
+    params: &[&[u8]],
+    colors: &mut TerminalColors,
+    answers: Option<&AnswerColors>,
+    pending_writes: &mut Vec<u8>,
+) {
     let mut i = 0;
     while i + 1 < params.len() {
         let Some(index) = parse_palette_index(params[i]) else {
@@ -1274,7 +1300,7 @@ fn handle_palette(params: &[&[u8]], colors: &mut TerminalColors, pending_writes:
         };
         let spec = params[i + 1];
         if spec == b"?" {
-            push_palette_reply(pending_writes, index, colors.query_palette(index));
+            push_palette_reply(pending_writes, index, colors.query_palette(index, answers));
         } else if let Some(rgb) = parse_color_spec(spec) {
             colors.set_palette(index, rgb);
         }
@@ -1303,6 +1329,7 @@ fn handle_single_color(
     code: &'static [u8],
     params: &[&[u8]],
     colors: &mut TerminalColors,
+    answers: Option<&AnswerColors>,
     pending_writes: &mut Vec<u8>,
 ) {
     const SLOTS: [(&[u8], ColorSlot); 3] = [
@@ -1316,9 +1343,9 @@ fn handle_single_color(
     for (&value, &(code, slot)) in params.iter().zip(&SLOTS[first..]) {
         if value == b"?" {
             let rgb = match slot {
-                ColorSlot::DefaultFg => colors.query_default_fg(),
-                ColorSlot::DefaultBg => colors.query_default_bg(),
-                ColorSlot::Cursor => colors.query_cursor(),
+                ColorSlot::DefaultFg => colors.query_default_fg(answers),
+                ColorSlot::DefaultBg => colors.query_default_bg(answers),
+                ColorSlot::Cursor => colors.query_cursor(answers),
             };
             push_single_color_reply(pending_writes, code, rgb);
             continue;

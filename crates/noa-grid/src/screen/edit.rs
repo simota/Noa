@@ -24,6 +24,7 @@ impl Screen {
     fn collapse_scrollback(&mut self) -> usize {
         let old_len = self.scrollback.len();
         let old_live_top = self.live_area_abs_top();
+        self.start_new_history_space();
         if old_len > 0 {
             self.invalidate_coordinate_space();
         }

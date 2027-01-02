@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,8 +12,8 @@ use noa_gpui_core::widgets::{
     Truncation,
 };
 use noa_gpui_core::{
-    Cursor, DragData, Event, EventCx, Key, Message, Modifiers, PaintCx, PointerButton, Role, Style,
-    UiTree, Widget, WidgetId, accesskit,
+    Cursor, DragData, Event, EventCx, Key, Message, Modifiers, PaintCx, PointerButton, Role,
+    Shortcut, Style, UiTree, Widget, WidgetId, accesskit,
 };
 use noa_gpui_scene::{Border, Color, ImageId, Point, Rect, Size};
 use noa_gpui_text::TextStore;
@@ -404,6 +405,7 @@ impl Pointer {
             map: self.map,
             is_covered: self.is_covered,
             is_hidden: self.is_hidden,
+            has_ended_a_composition: self.has_ended_a_composition,
             down,
             told: std::mem::take(&mut self.told),
             ..Self::default()
@@ -579,6 +581,15 @@ impl Pointer {
             }
         }
         (told, false)
+    }
+
+    fn rest(&mut self) -> Vec<Told> {
+        self.has_just_released = false;
+        let mut told = std::mem::take(&mut self.told);
+        told.extend(self.capture_lost().0);
+        told.extend(self.end_the_composition());
+        self.begin(Period::Nothing);
+        told
     }
 
     fn wheel(&mut self, turn: WheelTurn) -> bool {
@@ -1262,6 +1273,7 @@ enum WayOn {
     Reopen,
     Back,
     Reconnect,
+    EndTheSending,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1287,6 +1299,7 @@ impl Way {
             WayOn::Reopen => Action::Request(reopen(view?)?),
             WayOn::Back => Action::Request(Request::History { step }),
             WayOn::Reconnect => Action::Reconnect,
+            WayOn::EndTheSending => Action::EndTheSending,
         };
         Some(Self {
             on,
@@ -1299,35 +1312,47 @@ impl Way {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Card {
-    title: &'static str,
+    title: Cow<'static, str>,
     cause: String,
     ways: [Option<(&'static str, WayOn)>; 2],
 }
 
 impl Card {
-    fn waiting(title: &'static str) -> Self {
+    fn waiting(title: impl Into<Cow<'static, str>>) -> Self {
         Self::stopped(title, "", [None, None])
     }
 
     fn stopped(
-        title: &'static str,
+        title: impl Into<Cow<'static, str>>,
         cause: impl Into<String>,
         ways: [Option<(&'static str, WayOn)>; 2],
     ) -> Self {
         Self {
-            title,
+            title: title.into(),
             cause: cause.into(),
             ways,
         }
     }
 
     fn of(state: &UiState, has_picture: bool) -> Option<Card> {
+        if let Some(told) = state.told_of_the_files_under_way() {
+            let cause = format!("{told}。送り終わるまで、ページは操作できません。");
+            let ways = [None, Some(("送信をやめる", WayOn::EndTheSending))];
+            return Some(Card::stopped("ファイルを送っています", cause, ways));
+        }
         if let Some(reason) = &state.lost {
             let ways = [Some(("再接続", WayOn::Reconnect)), None];
-            return Some(Card::stopped("接続が切れました", reason, ways));
+            let title = match &state.far_host {
+                Some(host) => format!("{host} との接続が切れました").into(),
+                None => Cow::from("接続が切れました"),
+            };
+            return Some(Card::stopped(title, reason, ways));
         }
         let Some(view) = &state.view else {
-            return Some(Card::waiting("接続しています"));
+            return Some(Card::waiting(match &state.far_host {
+                Some(host) => format!("{host} に接続しています").into(),
+                None => Cow::from("接続しています"),
+            }));
         };
         let has_address = has_an_address(view);
         match (&view.phase, &view.load) {
@@ -1335,8 +1360,14 @@ impl Card {
             (Phase::NoBrowser { searched }, _) => Some(Card::stopped(
                 "ブラウザが見つかりません",
                 format!(
-                    "Chrome、Chromium、Edge、Brave のどれかが必要です。\n探した場所: {}",
-                    searched.join("、")
+                    "Chrome、Chromium、Edge、Brave のどれかが必要です。\n探した場所: {}{}",
+                    searched.join("、"),
+                    match &state.far_host {
+                        None => String::new(),
+                        Some(host) if host.noa.is_none() =>
+                            format!("\n{host} のブラウザの場所は、ここではまだ指定できません。"),
+                        Some(host) => format!("\n場所は {host} のパスで入力します。"),
+                    }
                 ),
                 [Some(("再試行", WayOn::Search)), None],
             )),
@@ -1424,6 +1455,7 @@ pub(crate) struct Preview {
     marks: Marks,
     submitted: Option<Submitted>,
     mods: Mods,
+    focused_before_the_rest: Option<u64>,
 }
 
 fn input(live: u64, event: InputEvent) -> Action {
@@ -1444,12 +1476,15 @@ pub(super) fn take_the_input_that_waits(message: &Message, tree: &UiTree) -> Vec
     let Some(area) = tree.root().and_then(|root| page_area(tree, root)) else {
         return Vec::new();
     };
-    let told = area.pointer.borrow_mut().flush().into_iter();
-    told.filter_map(|told| match told {
+    for_the_page(area.pointer.borrow_mut().flush())
+}
+
+fn for_the_page(told: Vec<Told>) -> Vec<Action> {
+    let inputs = told.into_iter().filter_map(|told| match told {
         Told::Page { live, event } => Some(input(live, event)),
         Told::Dragged | Told::Picked(_) | Told::Over(_) => None,
-    })
-    .collect()
+    });
+    inputs.collect()
 }
 
 pub(super) fn is_something_in_front_of(page: Rect, tree: &UiTree) -> bool {
@@ -1524,6 +1559,12 @@ impl Preview {
         let undecoded = self.display.undecoded.take()?;
         self.forget_what_is_being_decoded();
         Some(Action::FrameTaken(undecoded.seq))
+    }
+
+    pub(super) fn rest(&mut self, tree: &UiTree) -> Vec<Action> {
+        let has_the_focus = tree.focused() == Some(self.area);
+        self.focused_before_the_rest = has_the_focus.then_some(self.display.live);
+        for_the_page(self.display.pointer.borrow_mut().rest())
     }
 
     fn receive(&mut self, decoded: Result<(FrameMeta, Rgba)>) -> Option<u64> {
@@ -2000,10 +2041,17 @@ impl Preview {
     }
 
     fn sync_card(&mut self, tree: &mut UiTree, state: &UiState) {
-        let card =
-            Card::of(state, self.display.picture.is_some()).filter(|_| !self.still.is_wanted());
+        let rests = state.told_of_the_files_under_way().is_some();
+        let card = Card::of(state, self.display.picture.is_some())
+            .filter(|_| rests || !self.still.is_wanted());
         tree.set_hidden(self.stage, card.is_some());
         tree.set_hidden(self.card_widgets.panel, card.is_none());
+        if !rests
+            && self.focused_before_the_rest.take() == Some(self.display.live)
+            && tree.focused().is_none()
+        {
+            tree.set_focus(Some(self.area));
+        }
         let ways = card.as_ref().map_or([None, None], |card| card.ways);
         for (offered, way) in self.ways_offered.iter_mut().zip(ways) {
             let browser = self.card_widgets.entered_browser(tree);
@@ -2014,11 +2062,12 @@ impl Preview {
         }
         if let Some(card) = &card {
             let widgets = &self.card_widgets;
-            say(tree, widgets.title, card.title);
+            say(tree, widgets.title, &card.title);
             say(tree, widgets.cause, &card.cause);
             tree.set_hidden(widgets.cause, card.cause.is_empty());
             let searches = card.ways[0].is_some_and(|(_, way)| way == WayOn::Search);
-            tree.set_hidden(widgets.browser, !searches);
+            let takes_a_path = searches && state.host_without_its_noa().is_none();
+            tree.set_hidden(widgets.browser, !takes_a_path);
             for (button, way) in widgets.ways.into_iter().zip(card.ways) {
                 tree.set_hidden(button, way.is_none());
                 if let Some((label, _)) = way {
@@ -2165,6 +2214,7 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
     let row = tree.insert(Some(content), Container::row().gap(gap));
     let ways = [Emphasis::Primary, Emphasis::Normal]
         .map(|strength| tree.insert(Some(row), emphasis::button("", strength)));
+    tree.add_shortcut(Shortcut::key(Key::Escape), panel);
     tree.set_hidden(panel, true);
     CardWidgets {
         panel,
@@ -2183,6 +2233,11 @@ impl Preview {
 
     pub(super) fn end_the_session_of_the_input_method(&self) {
         self.surface.end_the_session_of_the_input_method();
+    }
+
+    #[cfg(test)]
+    pub(super) fn sessions_of_the_input_method_ended(&self) -> usize {
+        self.surface.sessions_ended()
     }
 }
 
@@ -2245,6 +2300,7 @@ impl Panel for Preview {
             marks: Marks::default(),
             submitted: None,
             mods: Mods::default(),
+            focused_before_the_rest: None,
         }
     }
 
@@ -2323,6 +2379,9 @@ impl Panel for Preview {
             }
             self.go_on_with_another_comment();
             return self.ask_again_about_the_pick(state);
+        }
+        if source == widgets.panel && state.told_of_the_files_under_way().is_some() {
+            return vec![Action::EndTheSending];
         }
         if message.downcast_ref::<ButtonClicked>().is_none() {
             return Vec::new();
@@ -2675,6 +2734,8 @@ mod tests {
                 }),
             );
             let state = UiState {
+                far_host: None,
+                carried: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Browse,

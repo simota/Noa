@@ -993,6 +993,80 @@ fn osc_11_and_color_queries_report_active_base_colors() {
 }
 
 #[test]
+fn color_queries_take_the_answer_colors_until_the_program_sets_its_own() {
+    const ASK_ALL: &[u8] = b"\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07";
+    let answers = |colors: [&str; 4]| {
+        let [palette, fg, bg, cursor] = colors;
+        format!(
+            "\x1b]4;1;rgb:{palette}\x1b\\\x1b]10;rgb:{fg}\x1b\\\
+             \x1b]11;rgb:{bg}\x1b\\\x1b]12;rgb:{cursor}\x1b\\"
+        )
+        .into_bytes()
+    };
+    let mut palette = xterm_palette();
+    palette[1] = Rgb::new(4, 4, 4);
+    let elsewhere = crate::AnswerColors {
+        foreground: Rgb::new(1, 1, 1),
+        background: Rgb::new(2, 2, 2),
+        cursor: Rgb::new(3, 3, 3),
+        palette: Box::new(palette),
+    };
+    let mut t = Terminal::new(GridSize::new(80, 24));
+    Stream::new().feed(ASK_ALL, &mut t);
+    let own = t.take_pending_writes();
+    let shown = t.colors.clone();
+
+    t.set_answer_colors(Some(std::sync::Arc::new(elsewhere)));
+    assert_eq!(t.colors, shown);
+    Stream::new().feed(ASK_ALL, &mut t);
+    let told = ["0404/0404/0404", "0101/0101/0101", "0202/0202/0202"];
+    let [palette, fg, bg] = told;
+    assert_eq!(
+        t.take_pending_writes(),
+        answers([palette, fg, bg, "0303/0303/0303"])
+    );
+
+    Stream::new().feed(b"\x1b]11;#090909\x07\x1b]4;1;#080808\x07", &mut t);
+    Stream::new().feed(ASK_ALL, &mut t);
+    assert_eq!(
+        t.take_pending_writes(),
+        answers(["0808/0808/0808", fg, "0909/0909/0909", "0303/0303/0303"])
+    );
+
+    Stream::new().feed(b"\x1b]111\x07\x1b]104\x07", &mut t);
+    t.set_answer_colors(None);
+    Stream::new().feed(ASK_ALL, &mut t);
+    assert_eq!(t.take_pending_writes(), own);
+}
+
+#[test]
+fn the_color_scheme_is_that_of_the_background_the_program_is_told() {
+    const DARK: &[u8] = b"\x1b[?997;1n";
+    const LIGHT: &[u8] = b"\x1b[?997;2n";
+    let mut t = Terminal::new(GridSize::new(80, 24));
+    let scheme_after = |bytes: &[u8], t: &mut Terminal| {
+        let mut stream = Stream::new();
+        stream.feed(bytes, t);
+        stream.feed(b"\x1b[?996n", t);
+        t.take_pending_writes()
+    };
+    assert_eq!(scheme_after(b"", &mut t), DARK);
+
+    t.set_answer_colors(Some(std::sync::Arc::new(crate::AnswerColors {
+        foreground: Rgb::new(0, 0, 0),
+        background: Rgb::new(250, 250, 250),
+        cursor: Rgb::new(0, 0, 0),
+        palette: Box::new(xterm_palette()),
+    })));
+    assert_eq!(scheme_after(b"", &mut t), LIGHT);
+    assert_eq!(scheme_after(b"\x1b]11;#101010\x07", &mut t), DARK);
+    assert_eq!(scheme_after(b"\x1b]111\x07", &mut t), LIGHT);
+
+    t.set_answer_colors(None);
+    assert_eq!(scheme_after(b"", &mut t), DARK);
+}
+
+#[test]
 fn osc_resets_restore_active_base_colors() {
     let mut palette = xterm_palette();
     palette[1] = Rgb::new(0x12, 0x34, 0x56);
@@ -1232,6 +1306,18 @@ fn osc22_sets_and_resets_the_pointer_shape() {
 
     Stream::new().feed(b"\x1b]22;text\x07\x1bc", &mut t);
     assert_eq!(t.mouse_shape(), None, "RIS restores the default pointer");
+}
+
+#[test]
+fn file_uri_path_on_accepts_only_the_named_host() {
+    for host in ["", "localhost", "home-mini", "Home-Mini.local"] {
+        let uri = format!("file://{host}/tmp/a%20b.txt#L10");
+        let path = crate::file_uri_path_on(&uri, "home-mini");
+        assert_eq!(path.as_deref(), Some("/tmp/a b.txt"), "{host}");
+    }
+    for uri in ["file://home/tmp/a", "file://relative", "https://home-mini/"] {
+        assert_eq!(crate::file_uri_path_on(uri, "home-mini"), None, "{uri}");
+    }
 }
 
 #[test]

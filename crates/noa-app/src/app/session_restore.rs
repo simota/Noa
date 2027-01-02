@@ -1,6 +1,28 @@
 use super::*;
 use crate::floating::FloatAnchor;
 
+struct OpenTab {
+    group: WindowGroupId,
+    is_mirror: bool,
+}
+
+fn saved_groups(
+    order: &[WindowId],
+    open_tab: impl Fn(WindowId) -> Option<OpenTab>,
+) -> Vec<(WindowGroupId, Vec<WindowId>)> {
+    let mut groups: Vec<(WindowGroupId, Vec<WindowId>)> = Vec::new();
+    for window_id in order {
+        let Some(tab) = open_tab(*window_id).filter(|tab| !tab.is_mirror) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(group, _)| *group == tab.group) {
+            Some((_, tabs)) => tabs.push(*window_id),
+            None => groups.push((tab.group, vec![*window_id])),
+        }
+    }
+    groups
+}
+
 /// Session persistence (`window-save-state`): capture the live window/tab/split
 /// topology + per-pane cwd, and rebuild it on launch.
 impl App {
@@ -10,16 +32,13 @@ impl App {
     /// as indices into that structure.
     fn capture_session(&self) -> session::SessionState {
         // Group native tabs by logical window, preserving `window_order`.
-        let mut groups: Vec<(WindowGroupId, Vec<WindowId>)> = Vec::new();
-        for window_id in &self.window_order {
-            let Some(state) = self.windows.get(window_id) else {
-                continue;
-            };
-            match groups.iter_mut().find(|(group, _)| *group == state.group) {
-                Some((_, tabs)) => tabs.push(*window_id),
-                None => groups.push((state.group, vec![*window_id])),
-            }
-        }
+        let groups = saved_groups(&self.window_order, |window_id| {
+            let state = self.windows.get(&window_id)?;
+            Some(OpenTab {
+                group: state.group,
+                is_mirror: state.mirror.is_some(),
+            })
+        });
 
         let focused_group = self
             .focused
@@ -204,11 +223,7 @@ impl App {
                     .and_then(|state| state.surfaces.get(pane))
                     .and_then(|surface| match &surface.transport {
                         SurfaceTransport::Local(_) => None,
-                        SurfaceTransport::Remote(remote) => Some(session::RemotePane {
-                            endpoint: remote.identity.endpoint.clone(),
-                            pane_id: remote.identity.pane_id,
-                            cached_title: remote.identity.cached_title.clone(),
-                        }),
+                        SurfaceTransport::Remote(remote) => Some(saved_remote(remote)),
                     }),
             },
             SplitTree::Split {
@@ -226,7 +241,7 @@ impl App {
     }
 
     /// Persist the current session to disk (atomic). A no-op while restoring,
-    /// when `window-save-state = never`, or when no windows are live — the last
+    /// when `window-save-state = never`, or when no local windows are live — the last
     /// case deliberately leaves the previously written file intact so the
     /// close-last-window path still restores that final window next launch.
     pub(super) fn persist_session(&mut self) {
@@ -237,6 +252,9 @@ impl App {
             return;
         };
         let state = self.capture_session();
+        if state.windows.is_empty() {
+            return;
+        }
         self.session_persister.save(path, state);
     }
 
@@ -299,15 +317,9 @@ impl App {
                 };
                 let first_leaf_cwd = tab.split.first_leaf_cwd();
                 let spawn_result = match tab.split.first_leaf_remote() {
-                    Some(remote) => self.spawn_detached_remote_tab(
-                        event_loop,
-                        target,
-                        crate::remote_attach::RemotePaneIdentity {
-                            endpoint: remote.endpoint,
-                            pane_id: remote.pane_id,
-                            cached_title: remote.cached_title,
-                        },
-                    ),
+                    Some(remote) => {
+                        self.spawn_detached_remote_tab(event_loop, target, saved_identity(remote))
+                    }
                     None => self.spawn_tab_with_cwd(event_loop, target, Some(first_leaf_cwd)),
                 };
                 let window_id = match spawn_result {
@@ -440,11 +452,7 @@ impl App {
                     self.detached_remote_surface(
                         placeholder_grid,
                         placeholder_rect,
-                        crate::remote_attach::RemotePaneIdentity {
-                            endpoint: remote.endpoint.clone(),
-                            pane_id: remote.pane_id,
-                            cached_title: remote.cached_title.clone(),
-                        },
+                        saved_identity(remote.clone()),
                     ),
                 ));
             } else {
@@ -483,16 +491,9 @@ impl App {
             .iter()
             .filter(|leaf| !leaf.is_root)
             .filter_map(|leaf| {
-                leaf.remote.as_ref().map(|remote| {
-                    (
-                        leaf.pane,
-                        crate::remote_attach::RemotePaneIdentity {
-                            endpoint: remote.endpoint.clone(),
-                            pane_id: remote.pane_id,
-                            cached_title: remote.cached_title.clone(),
-                        },
-                    )
-                })
+                leaf.remote
+                    .as_ref()
+                    .map(|remote| (leaf.pane, saved_identity(remote.clone())))
             })
             .collect::<Vec<_>>();
         if let Some(state) = self.windows.get_mut(&window_id) {
@@ -641,6 +642,26 @@ impl PaneMinter {
             Some(pane) => (pane, true),
             None => (PaneId::alloc(), false),
         }
+    }
+}
+
+fn saved_remote(remote: &RemoteSurfaceTransport) -> session::RemotePane {
+    session::RemotePane {
+        endpoint: remote.identity.endpoint.clone(),
+        pane_id: remote.identity.pane_id,
+        cached_title: remote.identity.cached_title.clone(),
+        server_instance: remote.server_instance(),
+    }
+}
+
+pub(super) fn saved_identity(
+    remote: session::RemotePane,
+) -> crate::remote_attach::RemotePaneIdentity {
+    crate::remote_attach::RemotePaneIdentity {
+        endpoint: remote.endpoint,
+        pane_id: remote.pane_id,
+        cached_title: remote.cached_title,
+        server_instance: remote.server_instance,
     }
 }
 
@@ -857,11 +878,37 @@ mod tests {
     }
 
     #[test]
+    fn the_session_file_holds_the_local_windows_only() {
+        let tab = |id: u64| WindowId::from(id);
+        let order = [tab(1), tab(2), tab(3), tab(4), tab(5)];
+        let open_tab = |id: WindowId| {
+            let (group, is_mirror) = match u64::from(id) {
+                1 | 4 => (1, false),
+                2 | 3 => (2, true),
+                _ => (3, false),
+            };
+            Some(OpenTab {
+                group: WindowGroupId(group),
+                is_mirror,
+            })
+        };
+        assert_eq!(
+            saved_groups(&order, open_tab),
+            [
+                (WindowGroupId(1), vec![tab(1), tab(4)]),
+                (WindowGroupId(3), vec![tab(5)]),
+            ]
+        );
+        assert_eq!(saved_groups(&[tab(2), tab(3)], open_tab), []);
+    }
+
+    #[test]
     fn split_rebuild_keeps_remote_identity_on_the_original_leaf() {
         let remote = session::RemotePane {
             endpoint: "server.local:61771".to_string(),
             pane_id: 19,
             cached_title: Some("remote editor".to_string()),
+            server_instance: None,
         };
         let node = session::PaneNode::Split {
             orientation: session::Orientation::Horizontal,
@@ -893,5 +940,52 @@ mod tests {
         assert_eq!(leaves[0].remote, Some(remote));
         assert_eq!(leaves[1].cwd.as_deref(), Some("/local"));
         assert_eq!(leaves[1].remote, None);
+    }
+
+    #[test]
+    fn only_a_device_pane_is_saved_with_the_server_that_listed_it() {
+        let saved = |endpoint: &str| {
+            saved_remote(&RemoteSurfaceTransport::detached(
+                crate::remote_attach::RemotePaneIdentity {
+                    endpoint: endpoint.to_string(),
+                    pane_id: 19,
+                    cached_title: None,
+                    server_instance: Some("a".to_string()),
+                },
+            ))
+            .server_instance
+        };
+        assert_eq!(saved("device:home-mini").as_deref(), Some("a"));
+        assert_eq!(saved("server.local:61771"), None);
+    }
+
+    #[test]
+    fn a_saved_device_leaf_comes_back_as_a_detached_pane_of_that_device() {
+        let state = session::parse(
+            r#"{"version":4,"focused_window":0,"windows":[{"frame":null,"focused_tab":0,"floats":[],
+            "tabs":[{"focused_leaf":0,"title":null,"floats":[],"split":{"type":"leaf","cwd":null,
+            "remote":{"endpoint":"device:home-mini","pane_id":19,"cached_title":null},
+            "scrollback":null,"floats":[]}}]}]}"#,
+        )
+        .unwrap();
+        let mut leaves = Vec::new();
+        build_split_tree(
+            &state.windows[0].tabs[0].split,
+            &mut PaneMinter { root: None },
+            &mut leaves,
+        );
+
+        let restored = RemoteSurfaceTransport::detached(saved_identity(
+            leaves.remove(0).remote.expect("a remote leaf"),
+        ));
+
+        assert_eq!(restored.identity.endpoint, "device:home-mini");
+        assert_eq!(restored.identity.pane_id, 19);
+        assert!(restored.identity.is_device());
+        assert_eq!(
+            *restored.state.lock(),
+            crate::remote_attach::RemoteAttachState::Detached
+        );
+        assert!(restored.connection.is_none());
     }
 }

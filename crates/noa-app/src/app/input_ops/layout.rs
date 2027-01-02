@@ -106,6 +106,14 @@ impl App {
         // Window/sidebar/font/fullscreen/split reflows all converge here.
         // Copy coordinates are not remapped across resize (FR-11).
         self.end_copy_mode_for_window(window_id);
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            let surfaces = &state.surfaces;
+            let is_here = |pane| surfaces.contains_key(&pane);
+            if state.operating_side.keep_live(is_here) {
+                state.window.request_redraw();
+                self.publish_operators();
+            }
+        }
         #[cfg(target_os = "macos")]
         let has_visible_background_image = self.background_image.has_visible_image();
         #[cfg(target_os = "macos")]
@@ -216,17 +224,18 @@ impl App {
             .map(|(pane_id, _, grid_size)| (*pane_id, *grid_size))
             .collect();
         if let Some(to_apply) = state.resize_throttle.submit(grid_targets, Instant::now()) {
-            apply_pane_grid_resize(state, &to_apply);
+            apply_pane_grid_resize(&mut state.operating_side, &mut state.surfaces, &to_apply);
         }
 
         // Resize overlay (Ghostty `resize-overlay`): surface the focused
         // pane's new `cols × rows` as a transient toast when the grid
         // actually changed. Under `after-first` the window's initial layout
         // (no previous grid) stays silent.
-        if let Some(grid) = targets
-            .iter()
-            .find(|(pane_id, _, _)| *pane_id == state.focused_pane)
-            .map(|(_, _, grid)| (grid.cols, grid.rows))
+        if state.operating_side.operator().is_none()
+            && let Some(grid) = targets
+                .iter()
+                .find(|(pane_id, _, _)| *pane_id == state.focused_pane)
+                .map(|(_, _, grid)| (grid.cols, grid.rows))
         {
             let now = (state.focused_pane, grid);
             let (changed, first) =

@@ -48,18 +48,22 @@ pub use kitty_placeholder::{PLACEHOLDER, PlaceholderRun, scan_row};
 pub use logical_line::LogicalLine;
 pub use modes::ModeState;
 pub use osc::{
-    AgentBlock, AgentState, AgentStatus, Notification, Osc52Policy, ProgramResumeAction,
-    ProgramResumeReport, ProgressCue, ProgressUpdate, ProgressValue, TerminalColors,
-    TerminalProgress, local_file_uri_path,
+    AgentBlock, AgentState, AgentStatus, AnswerColors, Notification, Osc52Policy,
+    ProgramResumeAction, ProgramResumeReport, ProgressCue, ProgressUpdate, ProgressValue,
+    TerminalColors, TerminalProgress, file_uri_path_on, local_file_uri_path,
 };
 pub use path::{PathMatch, detect_path_at_column};
 pub use screen::{KittyParent, KittyPlacement, Screen, VisibleKittyPlacement, kitty_image_size};
 pub use search::{SearchAnchor, SearchMatch, SearchState};
 pub use selection::{Selection, SelectionPoint, SelectionSnapshot};
-pub use snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};
+pub use snapshot::{
+    EncodedHistoryRows, HistoryPage, HistoryRows, MAX_HISTORY_PAGE_ROWS, ScrollbackSnapshot,
+    ScrollbackSnapshotInput,
+};
 pub use tabstops::Tabstops;
 pub use terminal::{
-    PromptJump, ShellIntegrationMark, ShellIntegrationMarkKind, Terminal, WindowResizeRequest,
+    HistoryPosition, PromptJump, ShellIntegrationMark, ShellIntegrationMarkKind, Terminal,
+    WindowResizeRequest,
 };
 pub use url::{UrlMatch, detect_url_at_column};
 pub use word::WordBoundaries;

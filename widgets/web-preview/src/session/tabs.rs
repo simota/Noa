@@ -206,7 +206,7 @@ impl Tabs {
 
     fn close_from(&self, tab: u64, origin: Origin) -> Result<Answered> {
         if origin == Origin::Cli {
-            self.board.used_from_the_shell(Instant::now());
+            self.board.start_the_lease(Instant::now());
         }
         let mut desk = self.desk();
         if origin == Origin::Cli && self.view_of(tab)?.is_frozen {
@@ -282,6 +282,10 @@ impl Session for Tabs {
         if let Some(host) = desk.hosts.get(&self.board.active()) {
             host.unwatch(window);
         }
+    }
+
+    fn expect_a_window_to_come_back(&self) {
+        self.board.start_the_lease(Instant::now());
     }
 
     fn ended(&self) -> Option<String> {
@@ -630,6 +634,19 @@ mod tests {
         stage.tabs.detach(window);
         stage.until("the end", || stage.tabs.ended().is_some());
         assert_eq!(stage.browser.process.stops(), 1);
+    }
+
+    #[test]
+    fn a_session_waits_for_a_window_that_comes_back() {
+        let stage = Stage::with_a_lease(Duration::from_secs(3_600));
+        for _ in ["the window", "the one that comes back"] {
+            let window = stage.tabs.attach(Outbox::new());
+            stage.until_ready(1);
+            stage.tabs.expect_a_window_to_come_back();
+            stage.tabs.detach(window);
+            assert_eq!(stage.ask(Request::Status, Origin::Widget(1)).err(), None);
+        }
+        assert_eq!(stage.browser.process.stops(), 0);
     }
 
     #[test]

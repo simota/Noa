@@ -45,7 +45,7 @@ pub(super) fn is_live(state: &UiState) -> bool {
             .is_some_and(|view| view.phase == Phase::Ready && view.frozen.is_none())
 }
 
-fn has_a_page(state: &UiState) -> bool {
+pub(super) fn has_a_page(state: &UiState) -> bool {
     let is_there = |view: &SessionView| matches!(view.load, Load::Loaded | Load::Loading);
     is_live(state) && state.view.as_ref().is_some_and(is_there)
 }
@@ -896,6 +896,8 @@ mod tests {
             let mut tree = UiTree::new();
             let root = tree.insert(None, Container::column());
             let state = UiState {
+                far_host: None,
+                carried: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Browse,

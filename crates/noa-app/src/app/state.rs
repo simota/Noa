@@ -176,6 +176,7 @@ pub(super) struct ChromeTextures {
     /// 1x1 opaque theme-tinted texture for pane scrollbars; each thumb and
     /// track takes its opacity when drawn.
     pub(super) scrollbar_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
+    pub(super) moving_divider_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// 1x1 translucent-white texture for the `visual-bell` full-window flash.
     pub(super) bell_flash_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Debug-only instrumentation for NFR-2 (no rebuild while scrubbing the
@@ -217,6 +218,7 @@ impl ChromeTextures {
         self.tab_bar_scratch = None;
         self.context_menu_scratch = None;
         self.scrollbar_tex = None;
+        self.moving_divider_tex = None;
         self.bell_flash_tex = None;
         // `rebuild_count` is deliberately left untouched — it counts total
         // lazy-init rebuilds across the process lifetime (AC-18 asserts it
@@ -254,6 +256,181 @@ impl ChromeTextures {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct WindowGroupId(pub(super) u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostFocus {
+    Follows,
+    Stays,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TabFocus {
+    pub(super) focused: PaneId,
+    pub(super) hovered: Option<PaneId>,
+    pub(super) zoomed: Option<PaneId>,
+    pub(super) zoom_anim: Option<split_tree::SplitZoomAnim>,
+}
+
+impl HostFocus {
+    pub(super) fn after_arrival(self, before: TabFocus, arrived: PaneId) -> TabFocus {
+        match self {
+            Self::Follows => TabFocus {
+                focused: arrived,
+                hovered: Some(arrived),
+                zoomed: None,
+                zoom_anim: None,
+            },
+            Self::Stays => before,
+        }
+    }
+
+    pub(super) fn after_pane_close(
+        self,
+        focused: PaneId,
+        closed: PaneId,
+        next_split: PaneId,
+    ) -> PaneId {
+        if self == Self::Stays && focused != closed {
+            focused
+        } else {
+            next_split
+        }
+    }
+
+    pub(super) fn after_float_toggle(
+        self,
+        toggled: PaneId,
+        now: crate::floating::FloatState,
+        focused: PaneId,
+        focused_is_collapsed: bool,
+        split_focus: PaneId,
+    ) -> Option<PaneId> {
+        if now == crate::floating::FloatState::Collapsed {
+            (focused == toggled).then_some(split_focus)
+        } else {
+            (self == Self::Follows || focused_is_collapsed).then_some(toggled)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabPlace {
+    pub(super) tab: WindowId,
+    pub(super) group: WindowGroupId,
+}
+
+impl TabPlace {
+    pub(super) fn keyboard_follows_pane(
+        self,
+        pane_is_now_in: Self,
+        can_focus_a_window_behind: bool,
+    ) -> Option<WindowId> {
+        let stays_in_its_window = pane_is_now_in.group == self.group;
+        (pane_is_now_in != self && (stays_in_its_window || can_focus_a_window_behind))
+            .then_some(pane_is_now_in.tab)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeldBy {
+    Pane(PaneId),
+    Overlay,
+}
+
+impl HeldBy {
+    pub(super) fn is_now_in(
+        self,
+        was_in: WindowId,
+        tab_of: impl FnOnce(PaneId) -> Option<WindowId>,
+    ) -> Option<WindowId> {
+        match self {
+            Self::Pane(pane) => tab_of(pane),
+            Self::Overlay => Some(was_in),
+        }
+    }
+}
+
+pub(super) struct HeldFocus {
+    pane: PaneId,
+    by: HeldBy,
+    place: TabPlace,
+    #[cfg(target_os = "macos")]
+    window: Arc<Window>,
+}
+
+impl App {
+    pub(super) fn held_focus(&self) -> Option<HeldFocus> {
+        let tab = self.focused?;
+        let state = self.windows.get(&tab)?;
+        Some(HeldFocus {
+            pane: state.focused_pane,
+            by: if self.overlay_has_the_keyboard(tab) {
+                HeldBy::Overlay
+            } else {
+                HeldBy::Pane(state.focused_pane)
+            },
+            place: TabPlace {
+                tab,
+                group: state.group,
+            },
+            #[cfg(target_os = "macos")]
+            window: state.window.clone(),
+        })
+    }
+
+    pub(super) fn end_composition_of_leaving_pane(
+        &mut self,
+        tab: WindowId,
+        pane: PaneId,
+        held: Option<&HeldFocus>,
+    ) {
+        let an_overlay_composes = held.is_some_and(|held| held.by == HeldBy::Overlay);
+        let Some(state) = self.windows.get_mut(&tab) else {
+            return;
+        };
+        if state.focused_pane == pane {
+            let losing_preedit = state.end_pane_preedit(pane);
+            if !(an_overlay_composes || state.background_tab) {
+                split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
+            }
+        }
+    }
+
+    pub(super) fn keep_held_focus(&mut self, held: HeldFocus) {
+        let tab_of = |pane| {
+            let mut tabs = self.windows.iter();
+            let (tab, _) = tabs.find(|(_, state)| state.surfaces.contains_key(&pane))?;
+            Some(*tab)
+        };
+        let follows_to = held.by.is_now_in(held.place.tab, tab_of).and_then(|tab| {
+            let group = self.windows.get(&tab)?.group;
+            held.place
+                .keyboard_follows_pane(TabPlace { tab, group }, cfg!(target_os = "macos"))
+        });
+        let Some(tab) = follows_to else {
+            return;
+        };
+        self.focus_pane(tab, held.pane);
+        if self
+            .windows
+            .get(&tab)
+            .is_some_and(|state| state.background_tab)
+        {
+            self.activate_tab(tab);
+        }
+        self.focused = Some(tab);
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self.windows.get(&tab) {
+            crate::macos_window::hand_keyboard_over_in_place(&held.window, &state.window);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabOpening {
+    Front,
+    Behind { beside: WindowId },
+}
+
 /// Whether a spawned tab joins the focused window or opens a new one; the only
 /// difference between `New Tab` (`cmd+t`) and `New Window` (`cmd+n`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +452,7 @@ pub(super) struct WindowState {
     /// Updated on a scale change and on a runtime font-size change.
     pub(super) font_px: f32,
     /// The logical window (AppKit tab group) this tab belongs to.
+    pub(super) mirror: Option<mirror_windows::MirrorTab>,
     pub(super) group: WindowGroupId,
     /// This tab's stable AppleScript id (agent-automation L2.1), allocated
     /// from `macos_applescript::alloc_tab_id` — or pre-allocated by the AE
@@ -415,6 +593,7 @@ pub(super) struct WindowState {
     /// `App::tick_resize_throttle`. Only the reflow + winsize are throttled —
     /// pane rects and pixel metrics stay live (see `apply_pane_layout_live`).
     pub(super) resize_throttle: crate::debounce::Throttle<Vec<(PaneId, GridSize)>>,
+    pub(super) operating_side: operating_side::OperatingSide,
     /// The focused pane's last laid-out grid size, for the resize-overlay
     /// change check (`resize-overlay = after-first` skips the first layout).
     pub(super) last_grid: Option<(PaneId, (u16, u16))>,
@@ -501,6 +680,7 @@ pub(super) struct Toast {
 pub(super) enum ToastKind {
     Resize,
     Undo(noa_config::ConfigUndo),
+    Notice,
     /// Something failed (OVL-1): drawn in the danger tone behind a "⚠" and
     /// announced to VoiceOver, never as a neutral pill.
     Error,
@@ -512,7 +692,7 @@ impl ToastKind {
     pub(super) fn tone(&self) -> crate::macos_overlay::ToastTone {
         match self {
             ToastKind::Resize => crate::macos_overlay::ToastTone::Readout,
-            ToastKind::Undo(_) => crate::macos_overlay::ToastTone::Notice,
+            ToastKind::Undo(_) | ToastKind::Notice => crate::macos_overlay::ToastTone::Notice,
             ToastKind::Error => crate::macos_overlay::ToastTone::Error,
         }
     }
@@ -1098,6 +1278,10 @@ pub(super) enum ConfirmAction {
         pane_id: PaneId,
         endpoint: crate::remote_attach::RemoteEndpoint,
     },
+    TakeOverRemote {
+        window_id: WindowId,
+        pane_id: PaneId,
+    },
     /// Paste raw (unencoded) text to the pane's pty. Encoding (bracketed or
     /// raw) happens at confirm time, not dialog-open time, so a bracketed-
     /// paste mode change while the dialog is open can't produce a stale
@@ -1141,6 +1325,9 @@ pub(super) enum ConfirmAction {
     },
     /// Close one native tab/session, discarding every pane in it.
     CloseTab { window_id: WindowId },
+    CloseOnDevice {
+        question: mirror_windows::CloseQuestion,
+    },
     /// Close every tab in one logical window group.
     CloseWindow { group: WindowGroupId },
     /// Quit the app, discarding every live session.
@@ -1217,6 +1404,7 @@ pub(super) struct Surface {
     /// `CursorMoved`/`ModifiersChanged` (`App::sync_hover_link`) and fed into
     /// `FrameSnapshot::hover_link` at redraw.
     pub(super) hover_link: Option<HoverLink>,
+    pub(super) host_links: super::host_links::HostLinks,
     /// The Session Overview mirror's read-only publish slot (Fix B, REQ-NF-6).
     pub(super) overview_snapshot: Arc<Mutex<Option<Arc<FrameSnapshot>>>>,
     /// Key of this pane's persisted scrollback snapshot, when
@@ -1265,6 +1453,8 @@ pub(super) struct Surface {
     /// each redraw so `FrameSnapshot::from_terminal_recycle` can reuse row/cell
     /// allocations and skip clean-row copies when the viewport is unchanged.
     pub(super) snapshot_recycle: noa_render::FrameSnapshotRecycle,
+    drawn_dimmed: bool,
+    asks_handed_over: Option<Arc<crate::io_thread::TakenAsks>>,
     /// Mirrors `Terminal::has_kitty_animation` without needing the terminal
     /// lock to read it: cloned once from `Terminal::kitty_animation_flag` at
     /// surface creation, kept in sync by `noa-grid` on every Kitty graphics
@@ -1365,6 +1555,8 @@ pub(super) enum SurfaceTransport {
     Remote(RemoteSurfaceTransport),
 }
 
+pub(super) type PtyResize = Box<dyn Fn(GridSize) -> noa_pty::Result<()> + Send>;
+
 pub(super) struct LocalSurfaceTransport {
     pub(super) pty_input_tx: crate::io_thread::PtyInputQueue,
     /// Main-thread handle to the PTY writer thread. Keyboard/paste/IME input
@@ -1384,7 +1576,7 @@ pub(super) struct LocalSurfaceTransport {
     /// `io_thread::spawn`'s `input_echo_served`.
     pub(super) input_echo_seq: Arc<AtomicU64>,
     pub(super) auto_approve_feedback_tx: Sender<crate::io_thread::AutoApproveFeedback>,
-    pub(super) resize_tx: Sender<GridSize>,
+    pub(super) resize_pty: PtyResize,
     pub(super) io_thread: Option<crate::io_thread::IoThreadHandle>,
     /// The shared cell backing this pane's io thread's `Redraw`/`PtyExit`/
     /// `Clipboard{Write,Read}`/`Notify`/`AutoApprove` event targets and its
@@ -1412,8 +1604,70 @@ pub(super) struct LocalSurfaceTransport {
 pub(super) struct RemoteSurfaceTransport {
     pub(super) identity: crate::remote_attach::RemotePaneIdentity,
     pub(super) state: Arc<Mutex<crate::remote_attach::RemoteAttachState>>,
+    pub(super) attempts_past_largest: Arc<AtomicU64>,
     pub(super) connection: Option<crate::remote_attach::RemoteConnectionHandle>,
     pub(super) card_seq: u64,
+    pub(super) mirrored: Option<MirroredSize>,
+    pub(super) panel: Option<Box<crate::mirror_sync::HostPanel>>,
+    pub(super) outbox: Option<Box<host_transfers::Outbox>>,
+}
+
+pub(super) struct MirroredSize {
+    pub(super) pane: Arc<crate::remote_attach::MirroredPane>,
+    pub(super) viewer_size: Option<GridSize>,
+}
+
+impl RemoteSurfaceTransport {
+    pub(super) fn detached(identity: crate::remote_attach::RemotePaneIdentity) -> Self {
+        Self {
+            outbox: identity.is_device().then(Default::default),
+            identity,
+            state: Arc::new(Mutex::new(
+                crate::remote_attach::RemoteAttachState::Detached,
+            )),
+            attempts_past_largest: Arc::default(),
+            connection: None,
+            card_seq: 1,
+            mirrored: None,
+            panel: None,
+        }
+    }
+
+    pub(super) fn server_instance(&self) -> Option<String> {
+        if !self.identity.is_device() {
+            return None;
+        }
+        self.connection
+            .as_ref()
+            .and_then(crate::remote_attach::RemoteConnectionHandle::attached_instance)
+            .or_else(|| self.identity.server_instance.clone())
+            .filter(|instance| !instance.is_empty())
+    }
+
+    pub(super) fn shown_state(&self) -> crate::remote_attach::ShownState {
+        let past_largest = self.attempts_past_largest.load(Ordering::Acquire);
+        crate::remote_attach::ShownState::new(&self.state.lock(), past_largest)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Dimming {
+    pub(super) is_dimmed: bool,
+    pub(super) has_changed: bool,
+}
+
+impl Dimming {
+    pub(super) fn apply_to(self, snapshot: &mut FrameSnapshot) {
+        if !self.is_dimmed {
+            return;
+        }
+        let blank = noa_grid::Cell::default();
+        for row in Arc::make_mut(&mut snapshot.rows) {
+            for cell in row.cells.iter_mut().filter(|cell| **cell != blank) {
+                cell.attrs.insert(noa_core::CellAttrs::FAINT);
+            }
+        }
+    }
 }
 
 /// See `Surface::held_snapshot`.
@@ -1441,6 +1695,26 @@ impl WindowState {
     pub(super) fn set_zoom_instant(&mut self, zoomed: Option<PaneId>) {
         self.zoomed = zoomed;
         self.split_zoom_anim = None;
+    }
+
+    pub(super) fn settle_focus(&mut self, focus: HostFocus, arrived: PaneId) {
+        let before = TabFocus {
+            focused: self.focused_pane,
+            hovered: self.last_mouse_pane,
+            zoomed: self.zoomed,
+            zoom_anim: self.split_zoom_anim,
+        };
+        let next = focus.after_arrival(before, arrived);
+        if next.focused != before.focused {
+            // End the old pane's composition, so its preedit isn't left
+            // drawn there.
+            let losing_preedit = self.end_pane_preedit(before.focused);
+            split_ops::reset_ime_for_focus_switch(&self.window, losing_preedit);
+        }
+        self.focused_pane = next.focused;
+        self.last_mouse_pane = next.hovered;
+        self.zoomed = next.zoomed;
+        self.split_zoom_anim = next.zoom_anim;
     }
 
     /// The split zoom tween, if one is in flight for a pane still in the tree.
@@ -1540,6 +1814,7 @@ impl Surface {
             auto_approve_guards,
             rect,
             hover_link: None,
+            host_links: Default::default(),
             overview_snapshot,
             scrollback_key: None,
             record_rows: None,
@@ -1549,6 +1824,8 @@ impl Surface {
             record_generation: 0,
             scrollback_dirty: false,
             snapshot_recycle: noa_render::FrameSnapshotRecycle::default(),
+            drawn_dimmed: false,
+            asks_handed_over: None,
             kitty_animation_flag,
             cursor_blink_state: CursorBlinkState::default(),
             cursor_glide: Default::default(),
@@ -1583,15 +1860,186 @@ impl Surface {
                 }
             }
             SurfaceTransport::Remote(remote) => {
+                self.host_links = Default::default();
                 if let Some(connection) = remote.connection.take() {
                     connection.shutdown_and_join();
+                }
+                if let Some(outbox) = &mut remote.outbox {
+                    outbox.stop();
                 }
             }
         }
     }
 
+    pub(super) fn hand_over_asks(&mut self, to: Option<&Arc<crate::io_thread::TakenAsks>>) {
+        let is_unchanged = match (&self.asks_handed_over, to) {
+            (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+            (before, now) => before.is_none() && now.is_none(),
+        };
+        if is_unchanged {
+            return;
+        }
+        self.asks_handed_over = to.cloned();
+        let mut terminal = self.terminal.lock();
+        if let Some(asks) = to {
+            asks.hand_over(&mut terminal);
+        } else {
+            terminal.set_serves_clipboard(true);
+            terminal.set_answer_colors(None);
+        }
+    }
+
+    pub(super) fn posts_notices(&self) -> bool {
+        match &self.transport {
+            SurfaceTransport::Local(_) => self.asks_handed_over.is_none(),
+            SurfaceTransport::Remote(remote) => remote
+                .mirrored
+                .as_ref()
+                .is_none_or(|mirrored| mirrored.pane.serves_asks()),
+        }
+    }
+
+    pub(super) fn is_read_at_the_host(&self) -> bool {
+        let is_listed_as_read = self.host_panel().is_some_and(|panel| !panel.attention);
+        is_listed_as_read && !self.posts_notices()
+    }
+
+    pub(super) fn queue_input(&self, bytes: Box<[u8]>) -> crate::io_thread::QueueInputResult {
+        match &self.transport {
+            // Reserve against the pane's shared byte budget, then write
+            // straight to the PTY writer thread — bypassing the io thread's
+            // output-batch loop so a keystroke isn't stuck behind a large
+            // pty-output batch. The reservation travels with the bytes and is
+            // released after the real write, preserving the overflow-cap
+            // accounting `PtyInputQueue::queue` would apply.
+            SurfaceTransport::Local(local) => match local.pty_input_tx.reserve(bytes) {
+                Some(reserved) => {
+                    // The echo-repaint generation advances when the writer
+                    // thread completes the real PTY write (the wrapper's
+                    // Drop), not here: output the io thread was already
+                    // parsing predates this input and must not consume the
+                    // echo debt.
+                    let stamped = crate::io_thread::EchoStampedInput::new(
+                        reserved,
+                        local.input_echo_seq.clone(),
+                    );
+                    match local.pty_writer.write_reserved(stamped) {
+                        Ok(()) => crate::io_thread::QueueInputResult::Queued,
+                        Err(_) => crate::io_thread::QueueInputResult::Disconnected,
+                    }
+                }
+                None => crate::io_thread::QueueInputResult::Dropped,
+            },
+            SurfaceTransport::Remote(remote) => {
+                if remote
+                    .connection
+                    .as_ref()
+                    .is_some_and(|connection| connection.send_input(bytes.into_vec()))
+                {
+                    crate::io_thread::QueueInputResult::Queued
+                } else {
+                    crate::io_thread::QueueInputResult::Disconnected
+                }
+            }
+        }
+    }
+
+    pub(super) fn follow_a_host_pane(&mut self, mirrored: crate::remote_attach::MirroredPane) {
+        if let SurfaceTransport::Remote(remote) = &mut self.transport {
+            remote.mirrored = Some(MirroredSize {
+                pane: Arc::new(mirrored),
+                viewer_size: None,
+            });
+            self.terminal.lock().set_keeps_view_on_resize(true);
+        }
+    }
+
+    pub(super) fn mirrored_pane(&self) -> Option<&Arc<crate::remote_attach::MirroredPane>> {
+        match &self.transport {
+            SurfaceTransport::Local(_) => None,
+            SurfaceTransport::Remote(remote) => Some(&remote.mirrored.as_ref()?.pane),
+        }
+    }
+
+    /// The grid a pane laid out for `viewer_size` shows. A pane of a mirror
+    /// window sends that size to its host, and shows the host's own while
+    /// another side operates the tab (`docs/specs/remote-control.md` §5.2).
+    pub(super) fn grid_for(&mut self, viewer_size: GridSize) -> GridSize {
+        let SurfaceTransport::Remote(remote) = &mut self.transport else {
+            return viewer_size;
+        };
+        let Some(mirrored) = &mut remote.mirrored else {
+            return viewer_size;
+        };
+        if mirrored.viewer_size.replace(viewer_size) != Some(viewer_size)
+            && let Some(connection) = &remote.connection
+        {
+            connection.resize(viewer_size);
+        }
+        mirrored.pane.host_size().unwrap_or(viewer_size)
+    }
+
+    /// Whether the next frame shows the last picture of a remote pane that is
+    /// away (`docs/specs/remote-control.md` §4.5).
+    pub(super) fn update_dimming(&mut self) -> Dimming {
+        use crate::remote_attach::RemoteAttachState::{Detached, Reconnecting};
+        let is_dimmed = match &self.transport {
+            SurfaceTransport::Remote(remote) => {
+                matches!(*remote.state.lock(), Reconnecting { .. } | Detached)
+            }
+            SurfaceTransport::Local(_) => false,
+        };
+        let has_changed = std::mem::replace(&mut self.drawn_dimmed, is_dimmed) != is_dimmed;
+        if has_changed {
+            self.snapshot_recycle = Default::default();
+        }
+        Dimming {
+            is_dimmed,
+            has_changed,
+        }
+    }
+
+    pub(super) fn follow_host_size(&mut self, host_size: Option<GridSize>) -> bool {
+        let SurfaceTransport::Remote(remote) = &self.transport else {
+            return false;
+        };
+        let Some(mirrored) = &remote.mirrored else {
+            return false;
+        };
+        let grid = host_size.or(mirrored.viewer_size).unwrap_or(self.grid_size);
+        let changes = self.grid_size != grid;
+        if changes {
+            self.grid_size = grid;
+            mirrored.pane.resize_as_the_host_did(&self.terminal, grid);
+        }
+        mirrored.pane.set_host_size(host_size);
+        changes
+    }
+
+    pub(super) fn host_panel(&self) -> Option<&crate::mirror_sync::HostPanel> {
+        match &self.transport {
+            SurfaceTransport::Local(_) => None,
+            SurfaceTransport::Remote(remote) => remote.panel.as_deref(),
+        }
+    }
+
+    pub(super) fn is_unlisted_remote(&self) -> bool {
+        self.is_remote() && self.host_panel().is_none()
+    }
+
+    pub(super) fn home_of_its_directory<'a>(&self, home_here: Option<&'a str>) -> Option<&'a str> {
+        home_here.filter(|_| !self.is_remote())
+    }
+
     pub(super) fn is_remote(&self) -> bool {
         matches!(self.transport, SurfaceTransport::Remote(_))
+    }
+
+    pub(super) fn mirrored_from(&self) -> Option<noa_remote::device::DeviceName> {
+        match &self.transport {
+            SurfaceTransport::Remote(remote) => remote.identity.device(),
+            SurfaceTransport::Local(_) => None,
+        }
     }
 }
 
@@ -1760,6 +2208,7 @@ mod chrome_textures_tests {
         assert!(textures.tab_bar_scratch.is_none());
         assert!(textures.context_menu_scratch.is_none());
         assert!(textures.scrollbar_tex.is_none());
+        assert!(textures.moving_divider_tex.is_none());
         assert!(textures.bell_flash_tex.is_none());
     }
 

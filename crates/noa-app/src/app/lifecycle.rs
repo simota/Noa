@@ -43,6 +43,7 @@ impl App {
             event_loop,
             group,
             InitialPane::Local { inherited_cwd: cwd },
+            TabOpening::Front,
         )
     }
 
@@ -65,6 +66,7 @@ impl App {
             event_loop,
             GroupChoice::Existing(group),
             InitialPane::DetachedRemote(identity),
+            TabOpening::Front,
         )
     }
 
@@ -82,7 +84,50 @@ impl App {
             .and_then(|id| self.windows.get(&id))
             .map(|state| state.group);
         let group = spawn_group_choice(target, focused_group);
-        self.spawn_tab_with_initial_pane_in_group(event_loop, group, initial_spec)
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            initial_spec,
+            TabOpening::Front,
+        )
+    }
+
+    pub(super) fn spawn_mirror_tab_behind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tab: mirror_windows::MirrorTab,
+        sibling: Option<WindowId>,
+    ) -> anyhow::Result<WindowId> {
+        let group = sibling
+            .and_then(|sibling| self.windows.get(&sibling))
+            .map_or(GroupChoice::Fresh, |state| {
+                GroupChoice::Existing(state.group)
+            });
+        let beside = sibling
+            .or(self.focused)
+            .or_else(|| self.window_order.last().copied());
+        let opening = beside.map_or(TabOpening::Front, |beside| TabOpening::Behind { beside });
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            InitialPane::Mirror(tab),
+            opening,
+        )
+    }
+
+    pub(super) fn spawn_tab_behind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        group: GroupChoice<WindowGroupId>,
+        (window_id, pane): (WindowId, PaneId),
+    ) -> anyhow::Result<WindowId> {
+        let inherited_cwd = self.inheritable_pane_cwd(window_id, pane);
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            InitialPane::Local { inherited_cwd },
+            TabOpening::Behind { beside: window_id },
+        )
     }
 
     fn spawn_tab_with_initial_pane_in_group(
@@ -90,13 +135,30 @@ impl App {
         event_loop: &ActiveEventLoop,
         group: GroupChoice<WindowGroupId>,
         initial_spec: InitialPane,
+        opening: TabOpening,
     ) -> anyhow::Result<WindowId> {
+        let mirror = match &initial_spec {
+            InitialPane::Mirror(tab) => Some(tab.clone()),
+            _ => None,
+        };
+        let group = match group {
+            GroupChoice::Existing(existing) => mirror_windows::group_a_tab_joins(
+                group,
+                self.mirror_device_of_group(existing),
+                mirror.as_ref().map(|tab| &tab.device),
+            ),
+            GroupChoice::Fresh => group,
+        };
         // Preserve the current tab as an insertion anchor before creating the
         // new window. Only a live tab in the requested logical group can
         // anchor insertion; every other path keeps the existing append
         // behavior.
+        let anchor = match opening {
+            TabOpening::Front => self.focused,
+            TabOpening::Behind { beside } => Some(beside),
+        };
         let tab_anchor = match group {
-            GroupChoice::Existing(group) => self.focused.filter(|window_id| {
+            GroupChoice::Existing(group) => anchor.filter(|window_id| {
                 self.window_order.contains(window_id)
                     && self
                         .windows
@@ -107,7 +169,7 @@ impl App {
         };
         let tab_insert_at = tab_insert_index(&self.window_order, tab_anchor);
         let remote_card_identity = match &initial_spec {
-            InitialPane::Local { .. } | InitialPane::Placeholder => None,
+            InitialPane::Local { .. } | InitialPane::Mirror(_) | InitialPane::Placeholder => None,
             InitialPane::DetachedRemote(identity) => Some(identity.clone()),
         };
         let group = match group {
@@ -195,8 +257,13 @@ impl App {
             Some((window, _, _)) => window.clone(),
             None => {
                 let window = Arc::new(
-                    self.create_tab_window(event_loop, inner_size, group, !early_show)
-                        .expect("failed to create window"),
+                    self.create_tab_window(
+                        event_loop,
+                        inner_size,
+                        group,
+                        !early_show && opening == TabOpening::Front,
+                    )
+                    .expect("failed to create window"),
                 );
                 crate::startup_trace::mark("window-created");
                 // Seed the system-appearance snapshot from the first real
@@ -655,12 +722,18 @@ impl App {
             InitialPane::DetachedRemote(identity) => {
                 self.detached_remote_surface(initial_grid_size, initial_rect, identity)
             }
-            InitialPane::Placeholder => self.placeholder_surface(initial_grid_size, initial_rect),
+            InitialPane::Mirror(_) | InitialPane::Placeholder => {
+                self.placeholder_surface(initial_grid_size, initial_rect)
+            }
         };
         let mut surfaces = HashMap::new();
         surfaces.insert(initial_pane, initial_surface);
 
         let font_px = font_pixel_size(self.runtime_font_size, window.scale_factor());
+        // AppKit reports a window that comes into view, not one opened out of
+        // it (`NSWindowDidChangeOcclusionStateNotification`).
+        let opens_out_of_sight =
+            opening != TabOpening::Front && (cfg!(target_os = "macos") || joins_shared_window);
         self.windows.insert(
             window_id,
             WindowState {
@@ -698,8 +771,8 @@ impl App {
                 scrollbar: Default::default(),
                 modifiers: ModifiersState::empty(),
                 key_modifiers: input::KeyModifierState::default(),
-                occluded: false,
-                background_tab: false,
+                occluded: opens_out_of_sight,
+                background_tab: opens_out_of_sight && joins_shared_window,
                 title: "Noa".to_string(),
                 title_zoom_mark: false,
                 title_wait_mark: false,
@@ -715,11 +788,13 @@ impl App {
                 link_click_in_flight: false,
                 file_drop: FileDropState::default(),
                 resize_throttle: crate::debounce::Throttle::new(RESIZE_REFLOW_THROTTLE_INTERVAL),
+                operating_side: Default::default(),
                 last_grid: None,
                 vt_resize_pending: Vec::new(),
                 resize_overlay: None,
                 bell_flash_until: None,
                 title_override: None,
+                mirror,
                 native_overlays: Default::default(),
                 applied_window_bg: None,
                 bg_refresh_last: None,
@@ -729,11 +804,26 @@ impl App {
         if let Some(identity) = remote_card_identity.as_ref() {
             self.register_remote_session_card(window_id, initial_pane, identity);
         }
+        if opening != TabOpening::Front && !joins_shared_window {
+            // Before the window becomes a tab: winit's `focus_window` ignores
+            // one AppKit never ordered in.
+            crate::macos_window::show_behind(&window);
+        }
         let inserted_after_anchor = tab_anchor
             .and_then(|anchor_id| self.windows.get(&anchor_id))
             .is_some_and(|anchor| {
-                joins_shared_window
-                    || crate::macos_window::insert_tab_after(&anchor.window, &window)
+                if joins_shared_window {
+                    return true;
+                }
+                #[cfg(target_os = "macos")]
+                if opening != TabOpening::Front {
+                    return crate::macos_window::place_unselected_native_tab(
+                        &window,
+                        &anchor.window,
+                        true,
+                    );
+                }
+                crate::macos_window::insert_tab_after(&anchor.window, &window)
             });
         if inserted_after_anchor {
             self.window_order.insert(tab_insert_at, window_id);
@@ -747,26 +837,47 @@ impl App {
         // A window seeded with the sidebar visible (`sidebar-enabled`) must turn
         // the io-thread gate on so its panes start publishing card state.
         self.refresh_sidebar_visible_gate();
-        if joins_shared_window {
+        if !joins_shared_window && hosting == sidebar::TabHosting::Shared {
+            self.tab_hosts.insert(window.id(), window_id);
+        }
+        if opening != TabOpening::Front {
+            self.sync_pane_visibility(window_id);
+            self.relayout_after_tab_opened_behind(window_id, group);
+            self.request_sidebar_redraw();
+        } else if joins_shared_window {
             // Bring the new tab to the front of the shared window; every
             // sibling relayouts because the tab bar may just have appeared.
             self.activate_tab(window_id);
             self.focused = Some(window_id);
             self.relayout_tab_siblings(window_id);
         } else {
-            if hosting == sidebar::TabHosting::Shared {
-                self.tab_hosts.insert(window.id(), window_id);
-            }
             self.focused = Some(window_id);
         }
-        if self.script_spawn.is_some() {
-            crate::macos_window::make_key_without_activating(&window);
-        } else {
-            window.focus_window();
+        if opening == TabOpening::Front {
+            if self.script_spawn.is_some() {
+                crate::macos_window::make_key_without_activating(&window);
+            } else {
+                window.focus_window();
+            }
         }
         self.request_overview_redraw();
         self.persist_session();
         Ok(window_id)
+    }
+
+    fn relayout_after_tab_opened_behind(&mut self, opened: WindowId, group: WindowGroupId) {
+        let tabs = ids_in_group(
+            &self.window_order,
+            |id| self.windows.get(&id).map(|state| state.group),
+            group,
+        );
+        let tab_bar_appeared = tabs.len() == 2;
+        for tab in tabs {
+            if tab == opened || tab_bar_appeared {
+                self.relayout_and_resize_window(tab);
+            }
+            self.request_window_redraw(tab);
+        }
     }
 
     /// Open the OS window for `group`'s first (or moved-out) tab. A macOS
@@ -849,21 +960,31 @@ impl App {
     /// holds its tabs the way the old one does. A lone tab already is its
     /// own window, so it stays put, as in Ghostty. The new window keeps the
     /// sidebar state the tab was laid out with.
-    pub(super) fn move_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(tab) = self.focused else {
-            return;
-        };
+    pub(super) fn move_tab_to_new_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tab: WindowId,
+        focus: HostFocus,
+    ) {
+        let held = self.held_focus().filter(|_| focus == HostFocus::Stays);
         #[cfg(target_os = "macos")]
-        if self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native) {
-            self.move_native_tab_to_new_window(tab);
-            return;
+        let is_native = self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native);
+        #[cfg(not(target_os = "macos"))]
+        let is_native = false;
+        if is_native {
+            #[cfg(target_os = "macos")]
+            self.move_native_tab_to_new_window(tab, focus);
+        } else {
+            self.move_shared_tab_to_new_window(event_loop, tab, focus);
         }
-        self.move_shared_tab_to_new_window(event_loop, tab);
+        if let Some(held) = held {
+            self.keep_held_focus(held);
+        }
     }
 
     /// [`Self::move_tab_to_new_window`] for a native macOS tab.
     #[cfg(target_os = "macos")]
-    fn move_native_tab_to_new_window(&mut self, window_id: WindowId) {
+    fn move_native_tab_to_new_window(&mut self, window_id: WindowId, focus: HostFocus) {
         let Some(group) = self.windows.get(&window_id).map(|state| state.group) else {
             return;
         };
@@ -881,7 +1002,15 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        if !crate::macos_window::move_tab_to_new_window(&state.window, &identifier) {
+        let moved = match focus {
+            HostFocus::Follows => {
+                crate::macos_window::move_tab_to_new_window(&state.window, &identifier)
+            }
+            HostFocus::Stays => {
+                crate::macos_window::move_tab_to_new_window_behind(&state.window, &identifier)
+            }
+        };
+        if !moved {
             return;
         }
         // The window's own floats stay in the window the tab is leaving
@@ -898,7 +1027,12 @@ impl App {
     /// surface with its siblings (`linux_tabs`): it gets an OS window and
     /// surface of its own, sized like the one it leaves, and hands the old
     /// window to its neighbour if it was in front.
-    fn move_shared_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop, tab: WindowId) {
+    fn move_shared_tab_to_new_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tab: WindowId,
+        focus: HostFocus,
+    ) {
         let order = self.tab_siblings(tab);
         let siblings: Vec<WindowId> = order.iter().copied().filter(|id| *id != tab).collect();
         if siblings.is_empty() {
@@ -917,7 +1051,12 @@ impl App {
         let size = old_window
             .inner_size()
             .to_logical::<f64>(old_window.scale_factor());
-        let window = match self.create_tab_window(event_loop, size, new_group, true) {
+        let window = match self.create_tab_window(
+            event_loop,
+            size,
+            new_group,
+            focus == HostFocus::Follows,
+        ) {
             Ok(window) => Arc::new(window),
             Err(err) => {
                 log::warn!("move_tab_to_new_window: could not create a window: {err}");
@@ -981,9 +1120,18 @@ impl App {
         state.created_transparent = window_created_transparent(self.config.background_opacity);
         // Front (and only) tab of the new window: takes `tab_hosts`, focus,
         // a relayout without the tab bar, and a redraw.
+        let host_focus = self.focused;
         self.activate_tab(tab);
-        self.focused = Some(tab);
-        window.focus_window();
+        match focus {
+            HostFocus::Follows => {
+                self.focused = Some(tab);
+                window.focus_window();
+            }
+            HostFocus::Stays => {
+                self.focused = host_focus;
+                crate::macos_window::show_behind(&window);
+            }
+        }
         // The new window may open on a monitor with another scale, and its
         // initial scale is not guaranteed to arrive as `ScaleFactorChanged`.
         if window.scale_factor() != old_window.scale_factor() {
@@ -1015,11 +1163,10 @@ impl App {
                 state.sidebar_drag = None;
             }
         }
-        if self
-            .sidebar_rename
-            .as_ref()
-            .is_some_and(|session| affected.contains(&session.window_id))
-        {
+        if self.sidebar_rename.as_ref().is_some_and(|session| {
+            session.window_id == tab
+                || session.card == Self::session_card_id(tab, session.card.pane_id)
+        }) {
             self.cancel_sidebar_rename();
         }
         // The tab bar leaves both windows (a lone tab has none) with no
@@ -1040,10 +1187,7 @@ impl App {
     /// places along its window's tab bar. A native macOS tab moves in its
     /// tab group and stops at the ends; tabs sharing an OS window follow
     /// `window_order`, and a move past an end wraps around.
-    pub(super) fn move_tab(&mut self, amount: isize) {
-        let Some(window_id) = self.focused else {
-            return;
-        };
+    pub(super) fn move_tab(&mut self, window_id: WindowId, amount: isize, focus: HostFocus) {
         let Some(group) = self.windows.get(&window_id).map(|state| state.group) else {
             return;
         };
@@ -1057,23 +1201,33 @@ impl App {
         if native {
             // The native order is the one on screen: a tab dragged in the
             // tab bar moves there without telling Noa.
-            let Some(state) = self.windows.get(&window_id) else {
+            tabs.sort_by_key(|id| self.native_tab_place(*id));
+            let (Some(state), Some(from)) = (
+                self.windows.get(&window_id),
+                tabs.iter().position(|id| *id == window_id),
+            ) else {
                 return;
             };
-            let Some((from, count)) = crate::macos_window::native_tab_position(&state.window)
-            else {
-                return;
-            };
-            let to = moved_tab_index(from, count, amount, false);
-            if !crate::macos_window::move_native_tab(&state.window, to) {
-                return;
+            let to = moved_tab_index(from, tabs.len(), amount, false);
+            if focus == HostFocus::Follows {
+                if !crate::macos_window::move_native_tab(&state.window, to) {
+                    return;
+                }
+            } else {
+                let selected = crate::macos_window::native_tab_is_selected(&state.window);
+                for step in unselected_tab_steps(&tabs, from, to, selected == Some(true)) {
+                    if let (Some(tab), Some(beside)) =
+                        (self.windows.get(&step.tab), self.windows.get(&step.beside))
+                    {
+                        crate::macos_window::place_unselected_native_tab(
+                            &tab.window,
+                            &beside.window,
+                            step.after,
+                        );
+                    }
+                }
             }
-            tabs.sort_by_key(|id| {
-                self.windows
-                    .get(id)
-                    .and_then(|state| crate::macos_window::native_tab_position(&state.window))
-                    .map_or(usize::MAX, |(index, _)| index)
-            });
+            tabs.sort_by_key(|id| self.native_tab_place(*id));
         }
         if !native {
             let Some(from) = tabs.iter().position(|id| *id == window_id) else {
@@ -1087,13 +1241,23 @@ impl App {
             tabs.insert(to, moved);
         }
         reorder_group(&mut self.window_order, &tabs);
-        self.reveal_tab_row(window_id);
+        if focus == HostFocus::Follows {
+            self.reveal_tab_row(window_id);
+        }
         // Tab order shows in the tab bar, the sidebar's cards and the
         // overview, and is what the session restores.
         self.request_window_redraw(window_id);
         self.request_sidebar_redraw();
         self.request_overview_redraw();
         self.persist_session();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn native_tab_place(&self, tab: WindowId) -> usize {
+        self.windows
+            .get(&tab)
+            .and_then(|state| crate::macos_window::native_tab_position(&state.window))
+            .map_or(usize::MAX, |(index, _)| index)
     }
 
     /// The macOS `tabbingIdentifier` for a logical window. Per-process
@@ -1256,7 +1420,6 @@ impl App {
         }
         let kitty_animation_flag = terminal.kitty_animation_flag();
         let terminal = Arc::new(Mutex::new(terminal));
-        let (resize_tx, resize_rx) = crossbeam_channel::unbounded();
         let (pty_input_tx, pty_input_rx) =
             crate::io_thread::input_channel_with_budget(pty.writer().budget());
         let (auto_approve_feedback_tx, auto_approve_feedback_rx) = crossbeam_channel::unbounded();
@@ -1287,26 +1450,20 @@ impl App {
             enabled: auto_approve_flag.clone(),
             guards: auto_approve_guards.clone(),
         };
-        let (ipc_tap, raw_attach_tap) = match ipc {
-            floating::IpcExposure::Listed => (
-                self.ipc_output_tap(window_id, pane_id),
-                self.register_ipc_attach_pane(
-                    window_id,
-                    pane_id,
-                    terminal.clone(),
-                    pty_input_tx.clone(),
-                ),
-            ),
-            // No id is minted and nothing is registered: the pane cannot be
-            // listed, resolved, attached to or pushed.
-            floating::IpcExposure::Hidden => (
-                ipc::hidden_ipc_output_tap(),
-                crate::io_thread::RawAttachTap::default(),
-            ),
+        let ipc_tap = match ipc {
+            floating::IpcExposure::Listed => self.ipc_output_tap(window_id, pane_id),
+            floating::IpcExposure::Hidden => ipc::hidden_ipc_output_tap(),
         };
+        let raw_attach_tap = self.register_ipc_attach_pane(
+            window_id,
+            pane_id,
+            terminal.clone(),
+            pty_input_tx.clone(),
+        );
         // Main-thread writer clone taken before `pty` moves into the io thread,
         // so keyboard/paste input writes straight to the writer thread.
         let pty_writer = pty.writer();
+        let pty_resizer = pty.resizer();
         let input_echo_seq = Arc::new(AtomicU64::new(0));
         // Pane-dnd L2(e): the io thread's event-target window id lives behind
         // this shared cell rather than baked into its closure, so a later
@@ -1321,7 +1478,6 @@ impl App {
                 window_id: io_window_id.clone(),
                 pane_id,
             },
-            resize_rx,
             pty_input_rx,
             auto_approve_feedback_rx,
             input_echo_seq.clone(),
@@ -1340,7 +1496,7 @@ impl App {
                 pty_writer,
                 input_echo_seq,
                 auto_approve_feedback_tx,
-                resize_tx,
+                resize_pty: Box::new(move |size| pty_resizer.resize(size)),
                 io_thread: Some(io_thread),
                 io_window_id,
                 auto_approve_flag,
@@ -1396,6 +1552,7 @@ impl App {
             endpoint: String::new(),
             pane_id: 0,
             cached_title: None,
+            server_instance: None,
         };
         self.detached_remote_surface(grid_size, rect, identity)
     }
@@ -1415,6 +1572,9 @@ impl App {
         pane: PaneId,
         new_window: bool,
     ) -> bool {
+        if self.refuse_in_mirror(source_window) {
+            return false;
+        }
         let Some(group) = self.windows.get(&source_window).map(|state| state.group) else {
             return false;
         };
@@ -1433,6 +1593,7 @@ impl App {
             event_loop,
             group,
             InitialPane::Placeholder,
+            TabOpening::Front,
         ) {
             Ok(window_id) => window_id,
             Err(err) => {
@@ -1449,9 +1610,10 @@ impl App {
             pane,
             new_tab,
             DestPlacement::Replace(placeholder),
+            HostFocus::Follows,
         );
         if !moved {
-            self.close_tab(event_loop, new_tab);
+            self.close_tab(event_loop, new_tab, HostFocus::Follows);
         }
         moved
     }
@@ -1479,14 +1641,7 @@ impl App {
         let overview_snapshot = Arc::new(Mutex::new(None));
         Surface::new(
             terminal,
-            SurfaceTransport::Remote(RemoteSurfaceTransport {
-                identity,
-                state: Arc::new(Mutex::new(
-                    crate::remote_attach::RemoteAttachState::Detached,
-                )),
-                connection: None,
-                card_seq: 1,
-            }),
+            SurfaceTransport::Remote(RemoteSurfaceTransport::detached(identity)),
             grid_size,
             rect,
             auto_approve_guards,
@@ -1527,7 +1682,7 @@ impl App {
     /// on its initial detached placeholder.
     pub(super) fn refresh_remote_session_card(&mut self, window_id: WindowId, pane_id: PaneId) {
         let preview_lines = self.config.sidebar_preview_lines;
-        let Some((identity, remote_state, terminal, seq)) = (|| {
+        let Some((identity, remote_state, terminal, seq, panel)) = (|| {
             let window = self.windows.get_mut(&window_id)?;
             let surface = window.surfaces.get_mut(&pane_id)?;
             let SurfaceTransport::Remote(remote) = &mut surface.transport else {
@@ -1536,16 +1691,21 @@ impl App {
             remote.card_seq = remote.card_seq.saturating_add(1);
             Some((
                 remote.identity.clone(),
-                remote.state.lock().clone(),
+                remote.shown_state(),
                 Arc::clone(&surface.terminal),
                 remote.card_seq,
+                remote.panel.clone(),
             ))
         })() else {
             return;
         };
 
         let (busy, preview) =
-            remote_session_card_content(&remote_state, &terminal.lock(), preview_lines);
+            remote_pane_card_content(&identity, remote_state, &terminal.lock(), preview_lines);
+        let (cwd, busy) = match panel {
+            Some(panel) => (panel.cwd, busy && panel.busy),
+            None => (format!("REMOTE {}", identity.endpoint), busy),
+        };
         let name = identity
             .cached_title
             .filter(|title| !title.trim().is_empty())
@@ -1554,7 +1714,7 @@ impl App {
             id: Self::session_card_id(window_id, pane_id),
             seq,
             name,
-            cwd: format!("REMOTE {}", identity.endpoint),
+            cwd,
             busy,
             updated_at: crate::localtime::wall_clock_now(),
             preview: Some(preview),
@@ -1573,8 +1733,19 @@ impl App {
     /// split pane, so the tab closes — every float of the tab. Workers that
     /// go back to their orchestrator (agent-orchestration D10) do not close.
     fn pane_float_running_program_count(&self, window_id: WindowId, pane_id: PaneId) -> usize {
+        self.floats_closing_with_pane(window_id, pane_id)
+            .into_iter()
+            .filter(|(tab, pane)| self.pane_has_running_program(*tab, *pane))
+            .count()
+    }
+
+    pub(super) fn floats_closing_with_pane(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) -> Vec<(WindowId, PaneId)> {
         let survive = self.window_floats_survive_tab(window_id);
-        self.windows.get(&window_id).map_or(0, |state| {
+        self.windows.get(&window_id).map_or(Vec::new(), |state| {
             let last_split_pane = !state.is_float(pane_id) && state.pane_count() <= 1;
             let closing = (!last_split_pane).then_some(pane_id);
             let heirs = self.surviving_heirs(window_id, closing, floating::CloseScope::Tab);
@@ -1606,13 +1777,12 @@ impl App {
                 .chain(orphans.iter().copied())
                 .collect();
             let workers = self.float_workers_closing_with(&closing_floats);
-            running_program_count(floats.iter().filter_map(|id| state.surfaces.get(id)))
-                + running_program_count(
-                    orphans
-                        .into_iter()
-                        .chain(workers)
-                        .filter_map(|(tab, id)| self.windows.get(&tab)?.surfaces.get(&id)),
-                )
+            floats
+                .into_iter()
+                .map(|id| (window_id, id))
+                .chain(orphans)
+                .chain(workers)
+                .collect()
         })
     }
 
@@ -1635,6 +1805,16 @@ impl App {
     /// The panes running a program that end with tab `window_id`: the one
     /// set the close confirmation counts and names.
     fn tab_closing_running_panes(
+        &self,
+        window_id: WindowId,
+        scope: floating::CloseScope,
+    ) -> Vec<(WindowId, PaneId)> {
+        let mut closing = self.panes_closing_with_tab(window_id, scope);
+        closing.retain(|(tab, pane)| self.pane_has_running_program(*tab, *pane));
+        closing
+    }
+
+    pub(super) fn panes_closing_with_tab(
         &self,
         window_id: WindowId,
         scope: floating::CloseScope,
@@ -1676,12 +1856,6 @@ impl App {
             own.into_iter()
                 .map(|pane| (window_id, pane))
                 .chain(orphans)
-                .filter(|(tab, id)| {
-                    self.windows
-                        .get(tab)
-                        .and_then(|state| state.surfaces.get(id))
-                        .is_some_and(surface_has_running_program)
-                })
                 .collect()
         })
     }
@@ -1778,6 +1952,9 @@ impl App {
     }
 
     pub(super) fn request_close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        if self.close_on_the_device(window_id, None) {
+            return;
+        }
         let running = self.tab_closing_running_panes(window_id, floating::CloseScope::Tab);
         if !running.is_empty() {
             // Only the front tab of a shared OS window draws the
@@ -1794,7 +1971,7 @@ impl App {
             self.open_confirm_dialog(window_id, message, ConfirmAction::CloseTab { window_id });
             return;
         }
-        self.close_tab(event_loop, window_id);
+        self.close_tab(event_loop, window_id, HostFocus::Follows);
     }
 
     /// [`close_tab_confirm_message`] for `window_id`: its title and the
@@ -1809,16 +1986,22 @@ impl App {
         };
         let programs: Vec<Option<String>> = running
             .iter()
-            .map(|(tab, pane)| {
-                self.session_store
-                    .get(&Self::session_card_id(*tab, *pane))
-                    .and_then(|card| card.process.clone())
-            })
+            .map(|(tab, pane)| self.program_name(*tab, *pane))
             .collect();
         close_tab_confirm_message(&state.title, &programs)
     }
 
-    pub(super) fn close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+    pub(super) fn program_name(&self, window_id: WindowId, pane_id: PaneId) -> Option<String> {
+        let card = Self::session_card_id(window_id, pane_id);
+        self.session_store.get(&card)?.process.clone()
+    }
+
+    pub(super) fn close_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        focus: HostFocus,
+    ) {
         // Before the surfaces are torn down and their keys are gone: a closed
         // tab's record must not outlive the tab.
         self.discard_window_records(window_id);
@@ -1877,7 +2060,8 @@ impl App {
         let interrupted_review = self
             .confirm_dialog
             .take_if(|session| {
-                session.window_id == window_id
+                focus == HostFocus::Follows
+                    && session.window_id == window_id
                     && matches!(
                         session.action,
                         ConfirmAction::ReviewWindows { .. } | ConfirmAction::ReviewTab { .. }
@@ -1926,6 +2110,7 @@ impl App {
                 self.focused = focused;
                 let target_exists = self.focused_window().is_some();
                 match tab_close_focus_decision(appkit_moves_focus, focused, target_exists) {
+                    _ if focus == HostFocus::Stays => {}
                     TabCloseFocusDecision::Deferred(window_id) => {
                         // AppKit transfers key/firstResponder after native-tab
                         // teardown, so re-focus on the next event-loop turn.
@@ -2124,8 +2309,11 @@ impl App {
             |id| self.windows.get(&id).map(|state| state.group),
             group,
         );
+        if self.end_display_of_mirror(event_loop, &tabs) {
+            return;
+        }
         for window_id in tabs {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
         }
     }
 
@@ -2138,7 +2326,11 @@ impl App {
             return;
         };
         let pane_id = state.focused_pane;
-        if close_targets_pane(state.is_float(pane_id), state.pane_count()) {
+        if close_command_names_a_pane(
+            state.mirror.is_some(),
+            state.is_float(pane_id),
+            state.pane_count(),
+        ) {
             self.request_close_pane(event_loop, window_id, pane_id);
         } else {
             self.request_close_tab(event_loop, window_id);
@@ -2158,10 +2350,10 @@ impl App {
             return;
         }
         if !state.is_float(pane_id) && state.pane_count() <= 1 {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
             return;
         }
-        self.close_pane(event_loop, window_id, pane_id);
+        self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows);
     }
 
     pub(super) fn request_close_pane(
@@ -2170,20 +2362,15 @@ impl App {
         window_id: WindowId,
         pane_id: PaneId,
     ) {
+        if self.close_on_the_device(window_id, Some(pane_id)) {
+            return;
+        }
         // floating-panes REQ-013: the pane's floats close with it, so their
         // running programs count too.
         let float_programs = self.pane_float_running_program_count(window_id, pane_id);
         let own_program = usize::from(self.pane_has_running_program(window_id, pane_id));
         if own_program + float_programs > 0 {
-            let message = if float_programs == 0 {
-                close_confirm_message(CloseConfirmTarget::Pane, 1)
-            } else {
-                close_confirm_plural(
-                    own_program + float_programs,
-                    "this pane and its floating panes",
-                    "Close them?",
-                )
-            };
+            let message = close_pane_confirm_message(own_program, float_programs);
             self.open_confirm_dialog(
                 window_id,
                 message,
@@ -2191,7 +2378,7 @@ impl App {
             );
             return;
         }
-        self.close_pane(event_loop, window_id, pane_id);
+        self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows);
     }
 
     pub(super) fn close_pane(
@@ -2199,6 +2386,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
         pane_id: PaneId,
+        focus: HostFocus,
     ) {
         if self
             .windows
@@ -2217,7 +2405,7 @@ impl App {
             .get(&window_id)
             .is_some_and(|state| state.contains_pane(pane_id) && state.pane_count() <= 1);
         if should_close_tab {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, focus);
             return;
         }
 
@@ -2286,9 +2474,12 @@ impl App {
                     state.return_pane =
                         floating::return_pane_after_close(state.return_pane, pane_id, next_split);
                 } else {
-                    state.focused_pane = next_split;
+                    state.focused_pane = focus.after_pane_close(losing, pane_id, next_split);
                 }
-                state.last_mouse_pane = Some(state.focused_pane);
+                state.last_mouse_pane = match focus {
+                    HostFocus::Follows => Some(state.focused_pane),
+                    HostFocus::Stays => state.last_mouse_pane.filter(|pane| *pane != pane_id),
+                };
                 if state.focused_pane != losing {
                     let losing_preedit = state.end_pane_preedit(losing) || closing_preedit;
                     split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
@@ -2298,7 +2489,7 @@ impl App {
         };
 
         if tab_should_close {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, focus);
             return;
         }
         // The surviving tab's tile must recomposite without the closed pane
@@ -2321,7 +2512,8 @@ impl App {
         // (including the popup's) on actual process exit, so this only
         // matters for the confirm-quit path below, not orphaned ptys.
         self.destroy_scratch_terminal();
-        if !self.config.confirm_quit {
+        let windows_are_mirrors = self.windows.values().map(|state| state.mirror.is_some());
+        if quits_without_a_question(self.config.confirm_quit, windows_are_mirrors) {
             event_loop.exit();
             return;
         }
@@ -2502,6 +2694,22 @@ fn remote_status_preview(text: &str) -> Vec<crate::session_store::PreviewLine> {
     }]]
 }
 
+fn remote_pane_card_content(
+    identity: &crate::remote_attach::RemotePaneIdentity,
+    shown: impl Into<crate::remote_attach::ShownState>,
+    terminal: &Terminal,
+    preview_lines: usize,
+) -> (bool, Vec<crate::session_store::PreviewLine>) {
+    let shown = shown.into();
+    match shown.state {
+        crate::remote_attach::RemoteAttachState::Reconnecting { .. } if identity.is_device() => (
+            false,
+            remote_status_preview(&format!("Reconnecting {}…", shown.attempt)),
+        ),
+        _ => remote_session_card_content(&shown.state, terminal, preview_lines),
+    }
+}
+
 fn remote_session_card_content(
     state: &crate::remote_attach::RemoteAttachState,
     terminal: &Terminal,
@@ -2531,6 +2739,9 @@ fn remote_session_card_content(
             false,
             remote_status_preview("Detached — Retry Attach to reconnect"),
         ),
+        crate::remote_attach::RemoteAttachState::Held(holder) => {
+            (false, remote_status_preview(&format!("Held by {holder}")))
+        }
     }
 }
 
@@ -2539,6 +2750,7 @@ enum InitialPane {
         inherited_cwd: Option<String>,
     },
     DetachedRemote(crate::remote_attach::RemotePaneIdentity),
+    Mirror(mirror_windows::MirrorTab),
     /// A process-less stand-in, replaced within the same call by a pane moved
     /// in from another tab ([`App::detach_pane_to_new_tab`]) — never drawn.
     Placeholder,
@@ -2602,5 +2814,29 @@ mod remote_session_card_tests {
             crate::session_store::preview_line_text(&preview[0]),
             "Reconnecting 4/10…"
         );
+    }
+
+    #[test]
+    fn a_device_card_counts_attempts_without_a_limit() {
+        let content = |endpoint: &str| {
+            let (busy, preview) = remote_pane_card_content(
+                &crate::remote_attach::RemotePaneIdentity {
+                    endpoint: endpoint.to_string(),
+                    pane_id: 7,
+                    cached_title: None,
+                    server_instance: None,
+                },
+                &crate::remote_attach::RemoteAttachState::Reconnecting {
+                    attempt: 4,
+                    delay: Duration::from_secs(8),
+                },
+                &Terminal::new(GridSize::new(20, 3)),
+                3,
+            );
+            assert!(!busy);
+            crate::session_store::preview_line_text(&preview[0])
+        };
+        assert_eq!(content("device:home-mini"), "Reconnecting 4…");
+        assert_eq!(content("server.local:61771"), "Reconnecting 4/10…");
     }
 }

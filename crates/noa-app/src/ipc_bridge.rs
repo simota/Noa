@@ -15,20 +15,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
 
-use noa_core::{CellAttrs, Color};
-use noa_grid::{Cell, Row as GridRow, Terminal};
+use noa_core::{CellAttrs, Color, GridSize};
+use noa_grid::{Cell, EncodedHistoryRows, HistoryPage, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
-    Attr, GridResult, IpcBackend, IpcError, PaneRef, Panel, PanelAgent, PanelExit, Row as WireRow,
-    SpawnParams, SpawnTarget, SplitDirection, TextResult, TextSource, TimelineCall, TimelineError,
-    WindowRef, WireId,
+    AttachSeed, Attr, GridResult, HistoryAnswer, HistoryPosition, HostFiles, IpcBackend, IpcError,
+    LayoutApplied, LayoutChange, PaneRef, Panel, PanelAgent, PanelExit, Row as WireRow,
+    SpawnParams, SpawnTarget, SplitDirection, StyledRows, TextResult, TextSource, TimelineCall,
+    TimelineError, WindowLayout, WindowRef, WireId,
 };
+use noa_remote::device::DeviceName;
 
+use crate::app::{OpenSessions, ViewerAct, ViewerDevice};
 use crate::events::UserEvent;
-use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap};
+use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap, TakenAsks};
+use crate::remote_files::RemoteFiles;
 use crate::session_store::{AgentKind, PreviewLine, SessionCard, SessionCardId};
 
 /// Maps IPC-visible pane ids (minted, monotonic u64s — DEC-B) to/from the
@@ -111,6 +115,7 @@ pub(crate) struct IpcShared {
     /// a `Terminal` lock. Shared, so a listing holds this lock only to take a
     /// reference, not to copy every panel.
     pub(crate) panels: Arc<Vec<Panel>>,
+    pub(crate) windows: Option<Arc<Vec<WindowLayout>>>,
     /// `(window_id, pane_id) -> Arc<Mutex<Terminal>>` for the off-main-thread
     /// `getText`/`getGrid` reads (short-held lock, per spec "制約").
     pub(crate) terminals: HashMap<(u64, u64), Arc<Mutex<Terminal>>>,
@@ -122,6 +127,7 @@ pub(crate) struct IpcShared {
     /// `App::sync_ipc_snapshot` reports one in `removedPaneIds` if its Surface
     /// closes before it is listed again; it is in neither listing by then.
     pub(crate) unlisted_live: std::collections::HashSet<u64>,
+    pub(crate) operators: HashMap<u64, DeviceName>,
 }
 
 impl IpcShared {
@@ -174,6 +180,19 @@ impl IpcShared {
             .cloned()
             .ok_or(IpcError::PaneClosed)
     }
+
+    fn is_operated_by(&self, pane: PaneRef, device: &DeviceName) -> bool {
+        let window = self.registry.resolve(pane).map(|(window, _)| window);
+        window.and_then(|window| self.operators.get(&window)) == Some(device)
+    }
+
+    pub(crate) fn resolve_attach_pane(&self, pane: PaneRef) -> Result<IpcAttachPane, IpcError> {
+        let key = self.registry.resolve(pane).ok_or(IpcError::UnknownPane)?;
+        self.attach_panes
+            .get(&key)
+            .cloned()
+            .ok_or(IpcError::PaneClosed)
+    }
 }
 
 /// The local pane resources needed by the raw attach backend. Clones retain
@@ -210,29 +229,65 @@ impl IpcAttachPane {
         &self,
         generation: u64,
         output: noa_ipc::AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         // This is the seed/live ordering boundary: the io thread also takes
         // this Terminal lock before parsing bytes and cloning the raw sink.
         // No socket or backpressured channel send occurs in this section.
+        let mut terminal = self.terminal.lock();
+        let seed = self
+            .raw_output
+            .register_and_seed(generation, output, &terminal)
+            .map_err(|()| IpcError::PaneClosed)?;
+        self.raw_output.end_asks_before(generation, &mut terminal);
+        Ok(seed)
+    }
+
+    fn reseed(&self, generation: u64) -> Result<noa_ipc::Reseed, IpcError> {
         let terminal = self.terminal.lock();
         self.raw_output
-            .register_and_seed(generation, output, &terminal)
+            .reseed(generation, &terminal)
             .map_err(|()| IpcError::PaneClosed)
     }
 
     fn write(&self, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
         match self.raw_output.queue_input(generation, &self.input, bytes) {
             Ok(QueueInputResult::Queued | QueueInputResult::Deferred) => Ok(()),
-            Ok(QueueInputResult::Dropped) => Err(IpcError::Internal(
-                "attach input queue capacity exceeded".to_string(),
+            Ok(QueueInputResult::Dropped) => Err(IpcError::NotReady(
+                "the pane has not read its earlier input".to_string(),
             )),
             Ok(QueueInputResult::Disconnected) => Err(IpcError::PaneClosed),
             Err(()) => Err(IpcError::PaneClosed),
         }
     }
 
+    pub(crate) fn apply_to_terminal<T>(
+        &self,
+        generation: u64,
+        apply: impl FnOnce(&mut Terminal) -> T,
+    ) -> Result<T, IpcError> {
+        let mut terminal = self.terminal.lock();
+        self.raw_output
+            .apply_to_terminal(generation, &mut terminal, apply)
+            .map_err(|()| IpcError::PaneClosed)
+    }
+
+    pub(crate) fn note_heard(&self, generation: u64) {
+        self.raw_output.note_heard(generation);
+    }
+
     fn detach(&self, generation: u64) {
         self.raw_output.detach(generation);
+    }
+
+    fn hand_over(&self, successor: u64) -> Result<(), IpcError> {
+        self.raw_output.hand_over(successor);
+        self.raw_output
+            .end_asks_before(successor, &mut self.terminal.lock());
+        self.validate()
+    }
+
+    pub(crate) fn cwd(&self) -> Option<String> {
+        self.terminal.lock().cwd.clone()
     }
 
     pub(crate) fn shutdown(&self) {
@@ -271,19 +326,39 @@ pub(crate) enum IpcActionKind {
     },
     ResizePane {
         pane: PaneRef,
+        generation: u64,
         cols: u16,
         rows: u16,
+    },
+    ViewerAct {
+        pane: PaneRef,
+        generation: u64,
+        viewer: ViewerDevice,
+        act: ViewerAct,
+    },
+    ViewerLeft {
+        pane: PaneRef,
+        generation: u64,
     },
     /// `noa.newTab`/`noa.split` with agent-orchestration extensions.
     Spawn {
         target: SpawnTarget,
         params: SpawnParams,
     },
+    ApplyLayout {
+        window_group: WindowRef,
+        expected_revision: Option<u64>,
+        change: LayoutChange,
+    },
+    SetClipboardImage {
+        png: Vec<u8>,
+    },
 }
 
 pub(crate) enum IpcActionReply {
     Ok,
     NewPane(PaneRef),
+    LayoutApplied(LayoutApplied),
 }
 
 /// The shared pending-request table `UserEvent::IpcAction` resolves against.
@@ -300,6 +375,8 @@ pub(crate) type IpcPendingTable = Arc<Mutex<HashMap<u64, PendingIpcAction>>>;
 /// mutations rather than adding a cancellation path (spec F-7).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+const ATTACH_END_POLL: Duration = Duration::from_millis(50);
+
 /// Hard ceiling on `noa.getGrid`'s `rowCount`, independent of the client's
 /// requested value (F-1 / NFR-2/NFR-4): bounds how many rows a single call
 /// walks under the `Terminal` lock, regardless of `cap_grid_rows`' later
@@ -307,6 +384,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// typical row count so `hasMore` paging — not this clamp — is normally
 /// what limits a response.
 const MAX_GRID_ROWS_PER_REQUEST: u64 = 2048;
+
+const ROOM_FOR_THE_FRAME_OF_A_PAGE_BYTES: usize = 1024;
+const HISTORY_PAGE_BUDGET_BYTES: usize =
+    noa_ipc::MAX_HISTORY_PAGE_BYTES - ROOM_FOR_THE_FRAME_OF_A_PAGE_BYTES;
 
 fn terminal_text_result(
     terminal: &mut Terminal,
@@ -367,19 +448,23 @@ fn terminal_grid_result(terminal: &Terminal, start_row: u64, row_count: u64) -> 
     }
 }
 
+pub(crate) type EventSink = Arc<dyn Fn(UserEvent) -> bool + Send + Sync>;
+
 /// The `noa-ipc` backend implementation wired to a running `App`. Cheap to
 /// clone; every clone shares the same registry/snapshot/pending-table state.
 #[derive(Clone)]
 pub(crate) struct AppIpcBackend {
     pub(crate) shared: Arc<Mutex<IpcShared>>,
-    pub(crate) proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    pub(crate) events: EventSink,
     pub(crate) pending: IpcPendingTable,
     pub(crate) next_request: Arc<AtomicU64>,
     /// The board timeline service (`docs/specs/board-timeline.md` D2/D5);
     /// `None` when it did not start. The capability is absent then, and
     /// while its store did not open.
-    pub(crate) timeline: Option<crate::timeline::TimelineHandle>,
-    pub(crate) widgets: Option<crate::widget::WidgetHandle>,
+    pub(crate) timeline: Option<Arc<crate::timeline::TimelineHandle>>,
+    pub(crate) widgets: Option<Arc<crate::widget::WidgetHandle>>,
+    pub(crate) clients: OpenSessions,
+    pub(crate) viewer: Option<ViewerDevice>,
 }
 
 impl AppIpcBackend {
@@ -388,7 +473,9 @@ impl AppIpcBackend {
     /// not start does). Waits for the service's first answer, on the
     /// connection thread.
     fn open_timeline(&self) -> Option<&crate::timeline::TimelineHandle> {
-        self.timeline.as_ref().filter(|timeline| timeline.opened())
+        self.timeline
+            .as_deref()
+            .filter(|timeline| timeline.opened())
     }
 
     /// Resolve a pane's ipc id to its live `terminals` read handle under a
@@ -400,32 +487,76 @@ impl AppIpcBackend {
     }
 
     fn resolve_attach_pane(&self, pane: PaneRef) -> Result<IpcAttachPane, IpcError> {
-        let shared = self.shared.lock();
-        let key = shared.registry.resolve(pane).ok_or(IpcError::UnknownPane)?;
-        shared
-            .attach_panes
-            .get(&key)
-            .cloned()
-            .ok_or(IpcError::PaneClosed)
+        self.shared.lock().resolve_attach_pane(pane)
+    }
+
+    fn post(
+        &self,
+        action: IpcActionKind,
+    ) -> Result<(u64, Receiver<Result<IpcActionReply, IpcError>>), IpcError> {
+        let request_id = self.next_request.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx): (Sender<Result<IpcActionReply, IpcError>>, Receiver<_>) = bounded(1);
+        self.pending
+            .lock()
+            .insert(request_id, PendingIpcAction { action, reply: tx });
+        if !(self.events)(UserEvent::IpcAction { request_id }) {
+            self.pending.lock().remove(&request_id);
+            return Err(IpcError::Internal("event loop gone".to_string()));
+        }
+        Ok((request_id, rx))
+    }
+
+    fn become_operator(
+        &self,
+        pane: PaneRef,
+        attach: &IpcAttachPane,
+        generation: u64,
+        viewer: &ViewerDevice,
+    ) -> Result<(), IpcError> {
+        if attach.raw_output.is_heard(generation)
+            && self.shared.lock().is_operated_by(pane, &viewer.name)
+        {
+            return Ok(());
+        }
+        let (_, sized) = self.post(IpcActionKind::ViewerAct {
+            pane,
+            generation,
+            viewer: viewer.clone(),
+            act: ViewerAct::Typed,
+        })?;
+        loop {
+            match sized.recv_timeout(ATTACH_END_POLL) {
+                Ok(result) => return result.map(|_| ()),
+                Err(RecvTimeoutError::Timeout) if attach.raw_output.is_active(generation) => {}
+                Err(_) => return Err(IpcError::PaneClosed),
+            }
+        }
+    }
+
+    fn give_side_to(&self, pane: PaneRef, generation: u64, act: ViewerAct) -> Result<(), IpcError> {
+        let (_, heard) = self.post(match &self.viewer {
+            Some(viewer) => IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer: viewer.clone(),
+                act,
+            },
+            None => IpcActionKind::ViewerLeft {
+                pane,
+                generation: generation - 1,
+            },
+        })?;
+        match heard.recv_timeout(REQUEST_TIMEOUT) {
+            Ok(_) | Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => Err(IpcError::PaneClosed),
+        }
     }
 
     /// Submit a mutation to the main thread and block for its reply
     /// (DEC-C). A dropped reply sender (main thread tore the pane down
     /// mid-flight) surfaces as `PaneClosed`; a timeout as `OutcomeUnknown`.
     fn submit(&self, action: IpcActionKind) -> Result<IpcActionReply, IpcError> {
-        let request_id = self.next_request.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx): (Sender<Result<IpcActionReply, IpcError>>, Receiver<_>) = bounded(1);
-        self.pending
-            .lock()
-            .insert(request_id, PendingIpcAction { action, reply: tx });
-        if self
-            .proxy
-            .send_event(UserEvent::IpcAction { request_id })
-            .is_err()
-        {
-            self.pending.lock().remove(&request_id);
-            return Err(IpcError::Internal("event loop gone".to_string()));
-        }
+        let (request_id, rx) = self.post(action)?;
         match rx.recv_timeout(REQUEST_TIMEOUT) {
             Ok(result) => result,
             Err(_) => {
@@ -464,6 +595,30 @@ impl IpcBackend for AppIpcBackend {
         Ok(terminal_grid_result(&terminal, start_row, row_count))
     }
 
+    fn get_history(
+        &self,
+        pane: PaneRef,
+        before: HistoryPosition,
+    ) -> Result<HistoryAnswer, IpcError> {
+        let end = usize::try_from(before.end).unwrap_or(usize::MAX);
+        let terminal = self.resolve_terminal(pane)?;
+        let page = terminal
+            .lock()
+            .history_page(before.space.0, end, HISTORY_PAGE_BUDGET_BYTES);
+        let rows = match page {
+            HistoryPage::Rows(rows) => rows,
+            HistoryPage::NothingOlder => return Ok(HistoryAnswer::NothingOlder),
+            HistoryPage::OtherSpace => return Ok(HistoryAnswer::AnotherSpace),
+        };
+        let encoded = rows.encode();
+        let EncodedHistoryRows { first, bytes } =
+            encoded.ok_or_else(|| IpcError::Internal("a history page did not encode".into()))?;
+        Ok(HistoryAnswer::Page(StyledRows {
+            first: first as u64,
+            encoded: bytes,
+        }))
+    }
+
     fn send_text(
         &self,
         pane: PaneRef,
@@ -472,16 +627,14 @@ impl IpcBackend for AppIpcBackend {
         require_paste_mode: bool,
         refuse_shell: bool,
     ) -> Result<(), IpcError> {
-        match self.submit(IpcActionKind::SendText {
+        self.submit(IpcActionKind::SendText {
             pane,
             text: text.to_string(),
             paste,
             require_paste_mode,
             refuse_shell,
-        })? {
-            IpcActionReply::Ok => Ok(()),
-            IpcActionReply::NewPane(_) => Ok(()),
-        }
+        })
+        .map(|_| ())
     }
 
     fn focus_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
@@ -491,21 +644,21 @@ impl IpcBackend for AppIpcBackend {
     fn new_tab(&self, window: Option<WindowRef>) -> Result<PaneRef, IpcError> {
         match self.submit(IpcActionKind::NewTab { window })? {
             IpcActionReply::NewPane(pane) => Ok(pane),
-            IpcActionReply::Ok => Err(IpcError::Internal("new_tab returned no pane".to_string())),
+            _ => Err(IpcError::Internal("new_tab returned no pane".to_string())),
         }
     }
 
     fn split(&self, pane: PaneRef, direction: SplitDirection) -> Result<PaneRef, IpcError> {
         match self.submit(IpcActionKind::Split { pane, direction })? {
             IpcActionReply::NewPane(pane) => Ok(pane),
-            IpcActionReply::Ok => Err(IpcError::Internal("split returned no pane".to_string())),
+            _ => Err(IpcError::Internal("split returned no pane".to_string())),
         }
     }
 
     fn spawn(&self, target: SpawnTarget, params: SpawnParams) -> Result<PaneRef, IpcError> {
         match self.submit(IpcActionKind::Spawn { target, params })? {
             IpcActionReply::NewPane(id) => Ok(id),
-            IpcActionReply::Ok => Err(IpcError::Internal("unexpected reply".to_string())),
+            _ => Err(IpcError::Internal("unexpected reply".to_string())),
         }
     }
 
@@ -522,12 +675,22 @@ impl IpcBackend for AppIpcBackend {
         pane: PaneRef,
         generation: u64,
         output: noa_ipc::AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
-        self.resolve_attach_pane(pane)?.open(generation, output)
+    ) -> Result<AttachSeed, IpcError> {
+        let attach = self.resolve_attach_pane(pane)?;
+        self.give_side_to(pane, generation, ViewerAct::Opened)?;
+        attach.open(generation, output)
+    }
+
+    fn reseed_attach(&self, pane: PaneRef, generation: u64) -> Result<noa_ipc::Reseed, IpcError> {
+        self.resolve_attach_pane(pane)?.reseed(generation)
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
-        self.resolve_attach_pane(pane)?.write(generation, bytes)
+        let attach = self.resolve_attach_pane(pane)?;
+        if let Some(viewer) = self.viewer.as_ref().filter(|_| !acts_by_itself(bytes)) {
+            self.become_operator(pane, &attach, generation, viewer)?;
+        }
+        attach.write(generation, bytes)
     }
 
     fn detach_attach(&self, pane: PaneRef, generation: u64) -> Result<(), IpcError> {
@@ -536,14 +699,94 @@ impl IpcBackend for AppIpcBackend {
         // a newer one because RawAttachTap performs the generation check.
         if let Ok(attach) = self.resolve_attach_pane(pane) {
             attach.detach(generation);
+            if self.viewer.is_some() {
+                self.post(IpcActionKind::ViewerLeft { pane, generation })?;
+            }
         }
         Ok(())
     }
 
-    fn resize_pane(&self, pane: PaneRef, cols: u16, rows: u16) -> Result<(), IpcError> {
+    fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        self.resolve_attach_pane(pane)?.hand_over(successor)?;
+        self.give_side_to(pane, successor, ViewerAct::TookOver)
+    }
+
+    fn resize_pane(
+        &self,
+        pane: PaneRef,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), IpcError> {
         self.resolve_attach_pane(pane)?.validate()?;
-        self.submit(IpcActionKind::ResizePane { pane, cols, rows })
-            .map(|_| ())
+        self.submit(match &self.viewer {
+            Some(viewer) => IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer: viewer.clone(),
+                act: ViewerAct::Wants(GridSize::new(cols, rows)),
+            },
+            None => IpcActionKind::ResizePane {
+                pane,
+                generation,
+                cols,
+                rows,
+            },
+        })
+        .map(|_| ())
+    }
+
+    fn take_asks(
+        &self,
+        pane: PaneRef,
+        generation: u64,
+        colors: noa_ipc::PaneColors,
+    ) -> Result<(), IpcError> {
+        let Some(viewer) = &self.viewer else {
+            return Err(IpcError::Unsupported("take_asks"));
+        };
+        let attach = self.resolve_attach_pane(pane)?;
+        attach.validate()?;
+        let asks = TakenAsks::new(attach.raw_output, generation, answer_colors(colors));
+        self.submit(IpcActionKind::ViewerAct {
+            pane,
+            generation,
+            viewer: viewer.clone(),
+            act: ViewerAct::TakesAsks(Arc::new(asks)),
+        })
+        .map(|_| ())
+    }
+
+    fn home_dir(&self) -> Option<String> {
+        self.viewer.as_ref()?;
+        dirs::home_dir().map(|home| home.to_string_lossy().into_owned())
+    }
+
+    fn open_session(&self) -> Box<dyn Send> {
+        Box::new(self.clients.join())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        let windows = self.shared.lock().windows.clone();
+        windows
+            .map(|windows| windows.as_ref().clone())
+            .ok_or_else(|| IpcError::NotReady("the windows are not listed yet".to_string()))
+    }
+
+    fn apply_layout(
+        &self,
+        window_group: WindowRef,
+        expected_revision: Option<u64>,
+        change: LayoutChange,
+    ) -> Result<LayoutApplied, IpcError> {
+        match self.submit(IpcActionKind::ApplyLayout {
+            window_group,
+            expected_revision,
+            change,
+        })? {
+            IpcActionReply::LayoutApplied(applied) => Ok(applied),
+            _ => Err(IpcError::Internal("unexpected reply".to_string())),
+        }
     }
 
     /// Answered by the timeline service thread, never the main thread: the
@@ -564,8 +807,30 @@ impl IpcBackend for AppIpcBackend {
         widgets.call(call)
     }
 
+    fn open_files(&self) -> Option<Box<dyn HostFiles>> {
+        self.viewer.as_ref()?;
+        let backend = self.clone();
+        let set_clipboard = Box::new(move |png| {
+            backend
+                .submit(IpcActionKind::SetClipboardImage { png })
+                .map(|_| ())
+        });
+        let files = RemoteFiles::new(Arc::clone(&self.shared), set_clipboard);
+        Some(Box::new(files))
+    }
+
     fn capabilities(&self) -> Vec<&'static str> {
-        let mut capabilities = Vec::new();
+        let mut capabilities = vec![
+            noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1,
+            noa_ipc::CAPABILITY_ATTACH_ACKNOWLEDGE,
+            noa_ipc::CAPABILITY_STYLED_HISTORY_V1,
+        ];
+        if self.viewer.is_some() {
+            capabilities.push(noa_ipc::CAPABILITY_PANE_ASKS_V1);
+            if crate::clipboard::TAKES_IMAGES {
+                capabilities.push(noa_ipc::CAPABILITY_CLIPBOARD_IMAGE_V1);
+            }
+        }
         if self.open_timeline().is_some() {
             capabilities.push(noa_ipc::CAPABILITY_BOARD_TIMELINE_V1);
         }
@@ -578,6 +843,24 @@ impl IpcBackend for AppIpcBackend {
             capabilities.push(noa_ipc::widget::CAPABILITY_WIDGET_OPERATIONS_V1);
         }
         capabilities
+    }
+}
+
+fn acts_by_itself(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\x1b[I" | b"\x1b[O") || is_clipboard_answer(bytes)
+}
+
+pub(crate) fn is_clipboard_answer(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1b]52;") || bytes.starts_with(b"\x1b]5522;")
+}
+
+fn answer_colors(told: noa_ipc::PaneColors) -> noa_grid::AnswerColors {
+    let rgb = |(r, g, b)| noa_core::Rgb::new(r, g, b);
+    noa_grid::AnswerColors {
+        foreground: rgb(told.foreground),
+        background: rgb(told.background),
+        cursor: rgb(told.cursor),
+        palette: Box::new(told.palette.map(rgb)),
     }
 }
 
@@ -1560,5 +1843,149 @@ mod tests {
             noa_ipc::protocol::DEFAULT_TEXT_MAX_BYTES,
         );
         assert_eq!(second.text, at_bottom.text);
+    }
+
+    #[test]
+    fn a_pane_that_has_gone_is_not_handed_over() {
+        let terminal = Arc::new(Mutex::new(Terminal::new(noa_core::GridSize::new(80, 24))));
+        let (input, _typed) = crate::io_thread::input_channel();
+        let attach = IpcAttachPane::new(terminal, RawAttachTap::default(), input);
+        let mut shared = IpcShared::default();
+        let pane = shared.registry.mint(10, 1);
+        shared.attach_panes.insert((10, 1), attach.clone());
+        let backend = AppIpcBackend {
+            shared: Arc::new(Mutex::new(shared)),
+            events: Arc::new(|_| true),
+            pending: Arc::default(),
+            next_request: Arc::default(),
+            timeline: None,
+            widgets: None,
+            clients: OpenSessions::new(Arc::new(|_| true)),
+            viewer: None,
+        };
+        backend.hand_over_attach(pane, 2).unwrap();
+        attach.shutdown();
+        assert!(matches!(
+            backend.hand_over_attach(pane, 3),
+            Err(IpcError::PaneClosed)
+        ));
+        backend.shared.lock().registry.prune(&Default::default());
+        assert!(matches!(
+            backend.hand_over_attach(pane, 4),
+            Err(IpcError::UnknownPane)
+        ));
+    }
+
+    #[test]
+    fn a_takeover_stops_the_former_owners_input_that_the_program_has_not_read() {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+        const FORMER_INPUT: usize = 256 * 1024;
+        let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
+            command: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "trap start=1 USR1; stty raw -echo; printf ready; \
+                 until [ \"$start\" ]; do sleep 0.05; done; cat"
+                    .to_string(),
+            ]),
+            ..noa_pty::PtyConfig::default()
+        })
+        .unwrap();
+        let read_until = |end: &[u8]| {
+            let mut read = Vec::new();
+            while !read.ends_with(end) {
+                match pty.event_rx().recv_timeout(PATIENCE).unwrap() {
+                    noa_pty::PtyEvent::Data(bytes) => read.extend_from_slice(&bytes),
+                    other => panic!("the program ended: {other:?}"),
+                }
+            }
+            read
+        };
+        read_until(b"ready");
+        let start_reading = || {
+            let program = libc::pid_t::try_from(pty.child_pid().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::kill(program, libc::SIGUSR1) }, 0);
+        };
+
+        let (input, input_rx) = crate::io_thread::input_channel_with_budget(pty.writer().budget());
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = pty.writer();
+        let forwarding = std::thread::spawn({
+            let forwarded = forwarded.clone();
+            move || {
+                for bytes in input_rx {
+                    let length = bytes.as_ref().len();
+                    let stamped = crate::io_thread::EchoStampedInput::new(bytes, Arc::default());
+                    writer.write_reserved(stamped).unwrap();
+                    forwarded.fetch_add(length, Ordering::AcqRel);
+                }
+            }
+        });
+
+        let terminal = Arc::new(Mutex::new(Terminal::new(noa_core::GridSize::new(80, 24))));
+        let mut shared = IpcShared::default();
+        let pane = shared.registry.mint(10, 1);
+        shared.attach_panes.insert(
+            (10, 1),
+            IpcAttachPane::new(terminal, RawAttachTap::default(), input.clone()),
+        );
+        let scopes = noa_ipc::ScopeSet::from_strings(["attach"]);
+        let server = noa_ipc::Server::start(
+            noa_ipc::ServerConfig {
+                port: 0,
+                bind_addr: noa_ipc::ServerConfig::DEFAULT_BIND_ADDR,
+                token: "token".to_string(),
+                allowed_scopes: scopes,
+                hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
+                handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
+            },
+            Arc::new(AppIpcBackend {
+                shared: Arc::new(Mutex::new(shared)),
+                events: Arc::new(|_| true),
+                pending: Arc::default(),
+                next_request: Arc::default(),
+                timeline: None,
+                widgets: None,
+                clients: OpenSessions::new(Arc::new(|_| true)),
+                viewer: None,
+            }),
+            noa_ipc::Broadcaster::new(),
+        )
+        .unwrap();
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        let connect = || noa_ipc::Client::connect(&url, "token", scopes).unwrap();
+
+        let paste = [&b"\x1b[200~"[..], &vec![b'a'; FORMER_INPUT], b"\x1b[201~"].concat();
+        let mut former = connect();
+        let mut former_raw = former.attach(pane).unwrap();
+        former_raw.send_raw(&paste).unwrap();
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while forwarded.load(Ordering::Acquire) < paste.len() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        let mut owner = connect();
+        let reservation = owner.reserve_attach_takeover(pane).unwrap();
+        let mut raw = owner.open_reserved_attach(pane, &reservation).unwrap();
+        assert_eq!(
+            input.queue(b"local".to_vec().into_boxed_slice()),
+            QueueInputResult::Queued
+        );
+        raw.send_raw(b"owner").unwrap();
+        assert!(pty.event_rx().is_empty(), "the program read too early");
+        start_reading();
+        let read = read_until(b"localowner");
+
+        let from_former = read.strip_suffix(b"localowner").unwrap();
+        let kept = from_former.strip_suffix(b"\x1b[201~");
+        let kept = kept.unwrap_or(from_former);
+        assert!(kept.len() < FORMER_INPUT / 4, "{} bytes", kept.len());
+        assert!(paste.starts_with(kept));
+        assert_eq!(from_former.len() > kept.len(), !kept.is_empty());
+
+        drop((raw, owner, former_raw, former, server, input));
+        forwarding.join().unwrap();
     }
 }

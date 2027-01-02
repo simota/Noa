@@ -39,7 +39,8 @@ impl App {
             io_thread.request_ipc_output_refresh();
         }
         if send_form_feed {
-            self.write_pane_pty_bytes(window_id, pane_id, &b"\x0c"[..]);
+            self.take_tab_back(window_id);
+            self.type_into_pane(window_id, pane_id, b"\x0c".to_vec());
         }
         // Ghostty's `select_all` commits its selection like a mouse release,
         // so it copies per `copy-on-select` too.
@@ -322,6 +323,42 @@ impl App {
         log_pty_input_result(result, len);
     }
 
+    pub(in crate::app) fn remote_connection(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) -> Option<&crate::remote_attach::RemoteConnectionHandle> {
+        let state = self.windows.get(&window_id)?;
+        match &state.surfaces.get(&pane_id)?.transport {
+            SurfaceTransport::Local(_) => None,
+            SurfaceTransport::Remote(remote) => remote.connection.as_ref(),
+        }
+    }
+
+    pub(in crate::app) fn pane_takes_answer(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        len: usize,
+    ) -> bool {
+        self.remote_connection(window_id, pane_id)
+            .is_none_or(|connection| connection.takes_answer(len))
+    }
+
+    pub(in crate::app) fn write_pane_answer(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        answer: Vec<u8>,
+    ) {
+        let len = answer.len();
+        if !self.pane_takes_answer(window_id, pane_id, len) {
+            log::warn!("dropping a clipboard answer of {len} bytes: the connection is behind");
+            return;
+        }
+        self.write_pane_pty_bytes(window_id, pane_id, answer);
+    }
+
     pub(in crate::app) fn queue_pane_pty_bytes(
         &self,
         window_id: WindowId,
@@ -330,10 +367,7 @@ impl App {
     ) -> crate::io_thread::QueueInputResult {
         let bytes: Box<[u8]> = bytes.into();
         if ime_trace_enabled() {
-            eprintln!(
-                "[ime-trace] pty write: {:?}",
-                String::from_utf8_lossy(&bytes)
-            );
+            eprintln!("[ime-trace] pty write: {}", ime_trace_text(&bytes));
         }
         let Some(surface) = self
             .windows
@@ -342,43 +376,7 @@ impl App {
         else {
             return crate::io_thread::QueueInputResult::Disconnected;
         };
-        match &surface.transport {
-            // Reserve against the pane's shared byte budget, then write
-            // straight to the PTY writer thread — bypassing the io thread's
-            // output-batch loop so a keystroke isn't stuck behind a large
-            // pty-output batch. The reservation travels with the bytes and is
-            // released after the real write, preserving the overflow-cap
-            // accounting `PtyInputQueue::queue` would apply.
-            SurfaceTransport::Local(local) => match local.pty_input_tx.reserve(bytes) {
-                Some(reserved) => {
-                    // The echo-repaint generation advances when the writer
-                    // thread completes the real PTY write (the wrapper's
-                    // Drop), not here: output the io thread was already
-                    // parsing predates this input and must not consume the
-                    // echo debt.
-                    let stamped = crate::io_thread::EchoStampedInput::new(
-                        reserved,
-                        local.input_echo_seq.clone(),
-                    );
-                    match local.pty_writer.write_reserved(stamped) {
-                        Ok(()) => crate::io_thread::QueueInputResult::Queued,
-                        Err(_) => crate::io_thread::QueueInputResult::Disconnected,
-                    }
-                }
-                None => crate::io_thread::QueueInputResult::Dropped,
-            },
-            SurfaceTransport::Remote(remote) => {
-                if remote
-                    .connection
-                    .as_ref()
-                    .is_some_and(|connection| connection.send_input(bytes.into_vec()))
-                {
-                    crate::io_thread::QueueInputResult::Queued
-                } else {
-                    crate::io_thread::QueueInputResult::Disconnected
-                }
-            }
-        }
+        surface.queue_input(bytes)
     }
 
     pub(in crate::app) fn resolve_pane_command_target(
@@ -401,6 +399,14 @@ pub(crate) fn ime_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("NOA_IME_TRACE").is_some())
 }
 
+pub(crate) fn ime_trace_text(bytes: &[u8]) -> String {
+    if crate::ipc_bridge::is_clipboard_answer(bytes) {
+        format!("a clipboard answer of {} bytes", bytes.len())
+    } else {
+        format!("{:?}", String::from_utf8_lossy(bytes))
+    }
+}
+
 fn log_pty_input_result(result: crate::io_thread::QueueInputResult, bytes_len: usize) {
     match result {
         crate::io_thread::QueueInputResult::Queued => {}
@@ -421,7 +427,22 @@ fn log_pty_input_result(result: crate::io_thread::QueueInputResult, bytes_len: u
 
 #[cfg(test)]
 mod tests {
-    use super::ime_trace_enabled;
+    use super::{ime_trace_enabled, ime_trace_text};
+
+    #[test]
+    fn a_trace_shows_what_was_typed_and_not_what_the_clipboard_holds() {
+        let secret = "aGFybWxlc3M=";
+        for answer in [
+            noa_grid::Terminal::osc52_read_reply("c", "harmless"),
+            format!("\x1b]5522;type=read:status=DATA;{secret}\x1b\\").into_bytes(),
+        ] {
+            assert!(String::from_utf8_lossy(&answer).contains(secret));
+            let shown = ime_trace_text(&answer);
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(shown.contains(&answer.len().to_string()), "{shown}");
+        }
+        assert_eq!(ime_trace_text(b"ls\r"), "\"ls\\r\"");
+    }
 
     // `ime_trace_enabled` caches its `std::env::var_os` read in a
     // process-lifetime `OnceLock`. This only pins the caching contract

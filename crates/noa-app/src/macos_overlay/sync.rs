@@ -6,9 +6,10 @@ use winit::window::Window;
 use super::imp;
 use super::model::{
     ChildExitedBar, ModalAxActions, NativeOverlayCache, OverlayColors, PaneRectPt,
-    ProcessMonitorViewModel, TITLE_PROMPT_HINT, ThemeSettingsViewModel, child_exited_bars_hash,
-    format_dialog_announcement, palette_selected_ax_label, process_monitor_row_ax_label,
-    process_monitor_view_model, theme_settings_selected_ax_label, theme_settings_view_model,
+    ProcessMonitorViewModel, TITLE_PROMPT_HINT, ThemeSettingsViewModel, TopBadge,
+    child_exited_bars_hash, format_dialog_announcement, palette_selected_ax_label,
+    process_monitor_row_ax_label, process_monitor_view_model, theme_settings_selected_ax_label,
+    theme_settings_view_model,
 };
 
 const PALETTE_OPEN_HINT: &str = "Arrow keys to navigate, Enter to select, Esc to close";
@@ -458,28 +459,24 @@ pub(crate) fn sync_toast(
     imp::rebuild_toast(window, toast, colors);
 }
 
-/// Sync the scratch terminal popup's persistent identity badge (kaizen
-/// cycle 2; window-centered like the toast, but top-anchored and left
-/// showing for the popup's whole lifetime instead of fading — the caller
-/// passes `Some` every redraw while the popup is shown, `None` to tear it
-/// down).
-pub(crate) fn sync_scratch_badge(
+pub(crate) fn sync_top_badge(
     window: &Window,
     cache: &mut NativeOverlayCache,
-    text: Option<&str>,
+    badge: Option<&TopBadge>,
     colors: &OverlayColors,
 ) {
-    let hash = text.map(|t| {
+    let hash = badge.map(|badge| {
         hash_u64(|h| {
-            t.hash(h);
+            badge.text.hash(h);
+            badge.area.hash_into(h);
             colors.hash_into(h);
         })
     });
-    if cache.scratch_badge == hash {
+    if cache.top_badge == hash {
         return;
     }
-    cache.scratch_badge = hash;
-    imp::rebuild_scratch_badge(window, text, colors);
+    cache.top_badge = hash;
+    imp::rebuild_top_badge(window, badge, colors);
 }
 
 /// Sync the child-exited bars of a window's panes: all of them are rebuilt
@@ -508,7 +505,7 @@ pub(super) struct ClearedOverlays {
     pub(super) confirm: Option<ModalAxActions>,
     pub(super) title_prompt: Option<ModalAxActions>,
     pub(super) toast: bool,
-    pub(super) scratch_badge: bool,
+    pub(super) top_badge: bool,
     pub(super) child_exited: bool,
 }
 
@@ -526,7 +523,7 @@ pub(super) fn clear_overlays_decision(
         confirm: confirm_sync_decision(cache, None, colors),
         title_prompt: title_prompt_sync_decision(cache, None, colors),
         toast: cache.toast.take().is_some(),
-        scratch_badge: cache.scratch_badge.take().is_some(),
+        top_badge: cache.top_badge.take().is_some(),
         child_exited: cache.child_exited.take().is_some(),
     }
 }
@@ -559,8 +556,8 @@ pub(crate) fn clear_overlays(
     if cleared.toast {
         imp::rebuild_toast(window, None, colors);
     }
-    if cleared.scratch_badge {
-        imp::rebuild_scratch_badge(window, None, colors);
+    if cleared.top_badge {
+        imp::rebuild_top_badge(window, None, colors);
     }
     if cleared.child_exited {
         imp::rebuild_child_exited_bars(window, &[]);

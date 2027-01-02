@@ -8,8 +8,9 @@ For operational procedures (enabling, tokens, troubleshooting) see `docs/runbook
 - **WebSocket over TCP**: `ws://<server-bind>:<server-port>/` (default bind `127.0.0.1`, default port `61771`). No TLS. The default is a loopback-only bind: setting `server-bind` (e.g. `0.0.0.0`) opts in to a bind address reachable directly from other hosts on the LAN (v2). Since there's still no TLS, a LAN bind should only be used on a trusted network. On untrusted networks, remote access should still go through a protected tunnel endpoint such as SSH or Tailscale. When using a tunnel, the network between endpoints is assumed to be protected by the tunnel.
 - The control endpoint at `/` uses **JSON-RPC 2.0** over WS text frames. Messages are ≤ 1 MiB and individual frames are ≤ 256 KiB. Exceeding either closes the connection with close code **1009** and reason `message too big`; the server reads and discards the rest of the frame for up to 2 seconds first, so the client can read the close frame. `noa_ipc::MAX_SEND_TEXT_BYTES` (250 KiB of JSON-encoded `text`) is the largest `noa.sendText` text that fits one frame.
 - The Rust `noa_ipc::Client` sends one text frame per request and checks the complete serialized request against the 256 KiB frame limit before writing. An oversized request returns `ClientError::InvalidInput` without sending it or closing the connection. The check includes the JSON envelope, escaped characters, and UTF-8 bytes, and applies to every method, including widget and spawn requests.
+- `noa_ipc::Client::connect_unix` opens the same protocol through a Unix socket forwarded to the server's port. It takes an absolute socket path. Its attach channels open on that socket too, at the path of `attachUrl`; the URL's host and port are ignored.
 - The attach endpoint at `/attach` is a separate raw binary channel described in [§6](#6-raw-attach-channel). It never carries JSON-RPC or base64-wrapped payloads.
-- Max 32 concurrent connections, counting both control and raw attach WebSockets. A connection beyond that completes the WebSocket handshake and is closed with close code **1013** (Try Again Later) and reason `too many connections`; retrying later can succeed. At most 4 such refusals run at once; past that, and for the per-address cap of a LAN bind, the connection is dropped unanswered. Older servers dropped every refused connection unanswered.
+- A server limits its concurrent connections, counting both control and raw attach WebSockets: 32 by default (`noa_ipc::ServerConfig::max_connections`, counted per server). A connection beyond that completes the WebSocket handshake and is closed with close code **1013** (Try Again Later) and reason `too many connections`; retrying later can succeed. At most 4 such refusals run at once; past that, and for the per-address cap of a LAN bind, the connection is dropped unanswered. Older servers dropped every refused connection unanswered.
 - **Connection deadlines**: the WS handshake must complete within 5 seconds of connecting (an absolute deadline; even a connection trickling bytes slowly to dodge per-read timeouts cannot exceed this), and `noa.hello` must succeed within 10 seconds of connecting. Connections that exceed these are closed server-side.
 
 ## 2. JSON-RPC conventions
@@ -50,12 +51,12 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 
 | Scope | Methods it covers |
 |---------|-------------|
-| `read` | listPanels / getText / getGrid / subscribe / unsubscribe |
-| `control` | focusPane / newTab / split / closePane |
-| `input` | sendText; also newTab / split when their `config` runs or types something |
-| `attach` | attach / detach / resizePane |
+| `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
+| `control` | focusPane / newTab / split / closePane / layout.apply |
+| `input` | sendText / statFile / readFile / storeFile / setClipboardImage; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
+| `attach` | attach / detach / resizePane / takeAsks |
 
-`grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
+`grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. `server-scopes` applies to the server of `server-enable` only: a server that Noa started for one approved remote device grants every scope that the device asks for. Methods on an ungranted scope return `-32003`.
 
 ## 5. Method reference
 
@@ -67,7 +68,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 | `token` | string | optional if header-authenticated | Bearer token |
 | `scopes` | string[] | — (omitted = `[]`) | requested scopes |
 
-result: `{"protocolVersion":3,"grantedScopes":["read"],"serverVersion":"0.1.2"}`
+result: `{"protocolVersion":3,"grantedScopes":["read"],"serverVersion":"0.1.2"}`, with `homeDir` (the host's home directory, to shorten `Panel.cwd`) from a server that Noa started for one remote device, when `read` is granted.
 
 ### noa.listPanels (requires read)
 
@@ -99,6 +100,22 @@ result: `{"paneId":"1","cols":80,"startRow":0,"coordinateGeneration":4,"oldestRo
 
 The response is rounded to fit within 256 KiB serialized. `hasMore:true` means only that the requested range was truncated by the 2048-row or 256 KiB response cap; it does not mean that newer or older history exists. Continue the same range from one past the last returned `Row.row`. If a single row exceeds the limit by itself, `-32005` is returned.
 
+### noa.getHistory (requires read; capability `styledHistoryV1`)
+
+| params | type | required | description |
+|--------|----|------|------|
+| `paneId` | string | ✓ | |
+| `space` | string | ✓ | the numbering of rows that `end` belongs to, as told with a seed ([§6](#position-of-a-seed-capability-styledhistoryv1)) |
+| `end` | number | ✓ | the row that follows the last one asked for |
+
+Answers the newest rows before `end` that fit in one page, with colors, links, wraps and wide characters. They come from the history of the primary screen, also while the pane shows the alternate screen; rows that are still on the screen are not part of it. One of:
+
+- `{"kind":"page","first":4120,"rows":"<base64>"}`: the rows `first` to `end - 1`, oldest first. The page before it ends at `first`. `rows` is at most 64 KiB before base64 and holds 1 to 2048 rows in the deflated record format of `crates/noa-grid/src/snapshot.rs`, at most 4 MiB inflated. Links longer than 4096 bytes are left out. A single row that is too large for a page comes without its links, or else without its colors, or else without its combining marks.
+- `{"kind":"nothingOlder"}`: the pane keeps no row before `end`.
+- `{"kind":"anotherSpace"}`: the rows were numbered anew since (a resize that moves rows, a clear of the scrollback, a reset), so `end` means nothing any more. The client asks for a repaint and counts from there.
+
+Output and the eviction of old rows keep the numbers. A client puts the rows of all pages before those that its terminal had when it had applied the seed.
+
 ### noa.sendText (requires input)
 
 params: `{"paneId":"1","text":"ls\n","paste":true}` / result: `{"ok":true}`
@@ -129,7 +146,7 @@ result: `{"paneId":"8"}`; the created pane's id.
 
 `auto` lets the server choose: with no pane yet spawned with `parentPaneId` equal to `paneId`, it splits `paneId` side-by-side; otherwise it splits the largest such pane along its longer side. When no candidate has room left, the new pane opens in a new tab of the same window instead. Also accepts the spawn extensions below.
 
-`float` opens a floating pane over `paneId` instead of splitting: collapsed to its title strip with `focus:false`, open and focused otherwise. It needs `parentPaneId` (invalid params without it), since `noa.listPanels` lists a float only as an orchestrator's worker; other floats stay out of every listing. A pane holds at most 8 floats; past that the request fails with an internal error. A server older than `float` rejects the value as invalid params.
+`float` opens a floating pane over `paneId` instead of splitting: collapsed to its title strip with `focus:false`, open and focused otherwise. It needs `parentPaneId` (invalid params without it), since `noa.listPanels` lists a float only as an orchestrator's worker; `noa.windows.list` lists every float. A pane holds at most 8 floats; past that the request fails with an internal error. A server older than `float` rejects the value as invalid params.
 
 ### Spawn extensions (newTab / split)
 
@@ -156,9 +173,16 @@ params: `{"paneId":"1"}` / result: `{"ok":true}`
 
 The `control` scope is treated as authorized automation, so the pane closes immediately even if a process is running, without going through the GUI confirmation dialog (the confirm dialog normally shown by e.g. cmd+w is skipped). `ok:true` is returned only after the close has actually been dispatched.
 
+A pane that this Noa mirrors from another device is refused (`-32603`) and nothing closes, here or there: the `control` scope of one machine does not end programs on another.
+
 ### noa.attach (requires attach)
 
-params: `{"paneId":"1"}`
+| params | type | required | description |
+|--------|----|------|------|
+| `paneId` | string | ✓ | the pane |
+| `takeover` | boolean | — | default `false`. `true` ends the pane's present lease and grants the caller a new one, in one step |
+| `acknowledge` | boolean | — | default `false`. `true` asks for a raw channel on which the client acknowledges output ([§6](#acknowledged-output-capability-attachacknowledge)). A server without the capability `attachAcknowledge` ignores it |
+| `history` | boolean | — | default `false`. `true`, together with `acknowledge`, asks for the position of every seed ([§6](#position-of-a-seed-capability-styledhistoryv1)). A server without the capability `styledHistoryV1` ignores it |
 
 result:
 
@@ -166,7 +190,11 @@ result:
 {"attachToken":"<opaque-one-time-token>","attachUrl":"ws://127.0.0.1:61771/attach"}
 ```
 
-Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The token is not embedded in the URL and must not be logged.
+`"acknowledge":true` is added when the request asked for it and the server honours it; without it the channel follows the rules for clients that do not acknowledge. `"history":true` is added in the same way.
+
+Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The error's `data` is `{"takeover":true}` when the server knows `takeover`, with `"holder":"office-mbp"` added when the owner is attached through a server that Noa started for one remote device. A server that sends no `data` cannot hand the pane over. The token is not embedded in the URL and must not be logged.
+
+With `takeover`, an unredeemed token of the former owner stops working, and its active raw channel closes with policy code `1008` and the reason `attach taken over by another client`; a client does not reconnect by itself after that reason. From the moment the response is sent, the former owner's raw input and `noa.resizePane`, those accepted before and not applied yet included, have no effect. Input that the pane's PTY already accepted is not taken back; a bracketed paste cut off there is closed (`ESC[201~`) before the next input. Of simultaneous takeovers the last one granted holds the pane. When the pane closes before it is handed over, the response is the error (`-32004` or `-32002`) and the caller holds no lease. A pane without a lease is attached as usual.
 
 Open `attachUrl` as a second WebSocket and send `attachToken` as the first **binary** frame within 10 seconds. A successful server sends the synthetic VT seed in one or more binary messages of at most 64 KiB, followed by an empty binary message that marks the seed boundary; later binary messages are live PTY bytes. A mismatched, expired, replayed, or non-binary token frame closes the WebSocket with policy code `1008` and the stable, non-secret reason `-32008 attach handshake failure`.
 
@@ -186,14 +214,32 @@ params: `{"paneId":"1","cols":120,"rows":40}` / result: `{"ok":true}`
 exceed 1,048,576 cells. Larger grids return `-32602` before reaching the pane
 backend.
 
+Without the pane's current lease the answer is `-32007`. Its `data` is `{"takenOver":true}` when a takeover ended the caller's lease; it can arrive before the raw channel's close reason and means the same, so the client does not reconnect by itself.
+
 Resizes the server-side terminal grid first and then updates the PTY winsize. A concurrent local GUI resize is last-writer-wins.
+
+Through a server that Noa started for one remote device, the size is remembered and applies while that device operates the pane's tab (`operatedBy`). The device's first raw input into the tab makes it the operator, and the remembered sizes of the tab are applied before that input reaches the PTY. The input waits for them however long the UI thread takes, and is dropped only when the attach ends first. A focus report and a clipboard answer (a message that begins with `OSC 52` or `OSC 5522`) reach the PTY without making the device the operator.
+
+### noa.takeAsks (requires attach; capability `paneAsksV1`)
+
+params: `{"paneId":"1","colors":{"foreground":"#d0d0d0","background":"#101010","cursor":"#ffffff","palette":["#000000", …]}}` / result: `{"ok":true}`
+
+Only a server that Noa started for one remote device has the capability; any other answers `-32018`. `palette` holds exactly 256 colors, each color is `#rrggbb`, and another shape is `-32602`. Without the pane's current lease the answer is that of `noa.resizePane`.
+
+The caller serves what the pane's programs ask for while its device operates the tab (`operatedBy`), until the attach ends:
+
+- Clipboard reads and writes (OSC 52, OSC 5522): the host neither carries them out, asks nor answers. The caller finds them in the raw output and sends an answer as raw input.
+- Notices (OSC 9, OSC 777, bell): the host marks its tab and sends no system notice.
+- Color questions (OSC 4, 10, 11, 12 and the color scheme, `CSI ? 996 n`): the host answers with `colors`; a color that the program set itself wins. A later call replaces the colors.
+
+While the host or another device operates the tab, and for a pane without this call, the host does all of it.
 
 ### noa.subscribe (requires read)
 
 | params | type | required | description |
 |--------|----|------|------|
-| `events` | (`"state_changed"` \| `"output"`)[] | ✓ | event types to subscribe to |
-| `paneIds` | string[] | — | omitted = all panels. When given, filters both `state_changed` and `output` events to this set |
+| `events` | (`"state_changed"` \| `"output"` \| `"layout"`)[] | ✓ | event types to subscribe to |
+| `paneIds` | string[] | — | omitted = all panels. When given, filters `state_changed`, `output` and `layout` events to this set |
 
 result: `{"subscriptionId":"1"}`
 
@@ -202,6 +248,140 @@ result: `{"subscriptionId":"1"}`
 ### noa.unsubscribe (requires read)
 
 params: `{"subscriptionId":"1"}` / result: `{"ok":true}`
+
+### Window layout (capability `remoteWindowsV1`)
+
+Without the capability in `noa.hello`, both methods return `-32018`.
+
+#### noa.windows.list (requires read)
+
+params: `{}` / result: `{"windows":[WindowLayout]}`
+
+```json
+{
+  "windowGroupId": "1", "revision": 7,
+  "tabs": [{
+    "windowId": "10", "title": "build", "operatedBy": "office-mbp", "autoApprove": false,
+    "root": {
+      "orientation": "horizontal", "ratio": 0.5,
+      "first": { "paneId": "11", "cols": 80, "rows": 24 },
+      "second": { "paneId": "12", "cols": 80, "rows": 24 }
+    },
+    "floats": [{
+      "paneId": "14", "cols": 40, "rows": 10,
+      "x": 0.125, "y": 0.75, "w": 0.25, "h": 0.5, "state": "normal"
+    }]
+  }]
+}
+```
+
+- `tabs` is in tab-bar order. `revision` is an unsigned JSON integer that grows with every change of the window's structure; a change of grid size, title or `operatedBy` keeps it.
+- `unlistedSplits` is `true` when the tab also has split panes that the host's own listing leaves out, and absent otherwise. It is settled before a subscription's `paneIds` are applied: panes that only this filter removes do not set it.
+- `operatedBy` names the device that types into the tab. Absent means the host itself.
+- A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
+- `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`; a maximized float has the place of what it fills, and a collapsed one the size it opens to. The rectangle is the one the host stores: the host draws a float no smaller than its minimum size, which these numbers do not include.
+- `floats` holds every float, also those `noa.listPanels` leaves out. Every pane listed here can be read and attached to; a pane that cannot be attached (one that mirrors another server) is left out, and a split with one side left is replaced by that side. A tab whose splits hold no such pane is listed with its `floats` and no `root`. `split`, `movePane` and `swapPanes` refuse a floating pane (`-32602`).
+
+#### noa.layout.apply (requires control)
+
+params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","windowId":"10"}}` / result: `{"revision":8}`, with `paneId` when the change created a pane.
+
+| `change.type` | other fields |
+|---|---|
+| `setRatio` | `windowId`, `path` (from the root, at most 32 of `"first"` \| `"second"`), `ratio` (0 to 1) |
+| `equalize` | `windowId` |
+| `moveTab` (also needs `input`) | `windowId`, `by` (signed integer) |
+| `moveTabToNewWindow` (also needs `input`) | `windowId` |
+| `movePane` (also needs `input`) | `paneId`, `targetPaneId`, `edge` (`left` \| `right` \| `up` \| `down`) |
+| `swapPanes` (also needs `input`) | `paneId`, `targetPaneId` (another split pane of the same tab, else `-32602`) |
+| `setTitle` | `windowId`, `title` (at most 1024 bytes, or `null` to clear it; required) |
+| `setAutoApprove` | `windowId`, `on` (`true` also needs `input`) |
+| `float` (also needs `input`) | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
+| `newTab` / `newWindow` | `fromPaneId` |
+| `split` | `fromPaneId`, `side` (`left` \| `right` \| `up` \| `down`) |
+| `closePane` (also needs `input`) | `paneId`, `confirmed` (boolean), `named` (optional, see below) |
+| `closeTab` (also needs `input`) | `windowId`, `confirmed` (boolean), `named` (optional, see below) |
+
+A change is carried out whatever the host has focused. One that does not touch the focused pane leaves the focus, the selected tab, the zoom and the key window of the host alone, so `float.focus-next` and `float.focus-previous` change nothing, and `float.toggle-focus` only collapses a float that covers its board. When the focused pane itself moves, the host's keyboard stays on it: its new tab is selected where its window needs that. When the change hides it, as collapsing a float does, the focus goes where the same local command sends it. No window is raised or activated, and a new or detached window opens behind the others; where the platform cannot focus a window without raising it (all but macOS), a focused pane that leaves its window leaves the keyboard there, on the pane the local command would choose.
+
+`swapPanes` exchanges the places of the two panes and keeps the splits and their ratios. A host that does not know it returns `-32602`.
+
+`movePane`, `swapPanes` and `moveTabToNewWindow` are the exception: they return `-32022` and change nothing while something other than a pane takes the keyboard at the host (a question, a prompt, a search, a rename, a menu, copy mode, the command palette, the settings, the Session Overview, an input method that composes text) in the tab the pane or tab leaves or the tab it goes to. A question about a window counts in each of its tabs, one about quitting in every tab, and a question, rename or picker that names a pane of another tab counts there too.
+
+A question about closing a pane, a tab, a window or the app that is open at the host is withdrawn when `noa.layout.apply` carries out a change: nothing closes, and a passing message that takes no key tells the host. A refused change and every other method, `noa.newTab` and `noa.split` included, leave the question open.
+
+`closePane` and `closeTab` close as ⌘W does at the host, without a question there. `closePane` on the only split pane of a tab closes the tab. Right before it closes, the host checks in this order, and a refused close changes nothing:
+
+1. When no other tab would stay open at the host, it returns `-32023`, also with `confirmed`. The Quick Terminal and the Scratch Terminal do not count as open.
+2. With `"confirmed":false`, when a program still runs in a pane that would end, it returns `-32024`. `data.panes` lists every pane that would end: the panes themselves, the floats that close with them and the workers that end with those.
+3. With `"confirmed":true`, `named` is the `data.panes` the person agreed to. Only the `paneId`s count. When a pane would end that `named` does not list, it returns `-32024` again with the new list; fewer panes, or another program in a pane that `named` lists, close.
+
+```json
+{"panes":[
+  {"kind":"split","paneId":"11","running":true,"program":"cargo"},
+  {"kind":"float","paneId":"14","running":false},
+  {"kind":"worker","paneId":"15","running":true}
+]}
+```
+
+`kind` is `split`, `float` or `worker`. `program` is absent while nothing runs or the name is not known yet.
+
+`moveTab.by` counts every tab of the window at the host, also one that `noa.windows.list` leaves out.
+
+`revision` in the result is that of `windowGroupId`; when the change left no listed pane in that window, it is that of the window the pane or tab moved to.
+
+`expectedRevision` is required for `setRatio` and optional elsewhere. One that is not the window's current revision returns `-32021` with `"data":{"revision":<current>}`, and nothing changes. A value outside the limits above returns `-32602`; a number JSON cannot hold, such as `1e999`, is a parse error (`-32700`).
+
+### Files of the host (capability `hostFilesV1`)
+
+Only a server that Noa started for one remote device has the capability. Elsewhere the four methods are unknown (`-32601`). They run on the thread of their connection: a slow disk holds up the later requests of that connection and no other.
+
+#### noa.statFile (requires input)
+
+params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"kind":"file","openRefused":false,"path":"/work/src/main.rs","realPath":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
+
+- `path` is the text in the pane's output. `~/` is the host's home, `/` starts an absolute path, and anything else is relative to the directory the pane last reported (OSC 7); without one the answer is `null`.
+- `path` in the result is absolute, and without `.` and `..` unless a link on the way gives `..` another meaning. Links are followed for `kind` and `size`.
+- `realPath` is `path` with every link on the way resolved. It is absent when the host cannot resolve it or the result is not UTF-8, and a host older than the field never has it.
+- `kind` is `file`, `directory` or `other`.
+- `openRefused` is `true` when the host itself would not open it on a click: it would launch, or it is a Finder alias.
+
+#### noa.readFile (requires input)
+
+params: `{"path":"/work/src/main.rs","offset":0,"maxBytes":65536}` / result: `{"data":"<base64>","modified":"1798784144.123456789","size":1204}`
+
+- A part is at most 64 KiB; a larger `maxBytes` is lowered to it. From `offset` = `size` on, `data` is empty.
+- `size` and `modified` are taken before the bytes are read. A file is read unchanged when they are the same in every part and in one more request at `offset` = `size`. `modified` is only for that comparison.
+- A path that is not absolute, cannot be opened or is no regular file returns `-32602`. A FIFO or device is refused without waiting for it.
+
+#### noa.storeFile (requires input)
+
+| params | type | required | description |
+|--------|----|------|------|
+| `name` | string | first part | the file's name |
+| `fileId` | string | later parts | from the answer to the first part |
+| `offset` | number | ✓ | bytes sent before this part |
+| `data` | string | ✓ | base64 of at most 64 KiB (`-32005` above it) |
+| `last` | boolean | ✓ | whether this part completes the file |
+
+result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<id>/screen.png"}` for the last part.
+
+- A name that is empty, `.` or `..`, holds a slash or NUL, or is over 255 bytes returns `-32602`.
+- The file has mode 0600 in a directory of its own with mode 0700, in the temporary folder of the host's Noa.
+- A file is at most 64 MiB (`-32005`), and a connection has at most 4 unfinished files (`-32011`). A file sent in one part (`offset` 0, `last` true) counts too: it is refused while 4 others are unfinished.
+- A part at another `offset`, one that takes the file over its limit and one that cannot be written end the file: it is removed, and its `fileId` is unknown (`-32602`).
+- Unfinished files are removed when the connection ends. Noa never removes a finished one.
+
+#### noa.setClipboardImage (requires input; capability `clipboardImageV1`)
+
+params: `{"path":"/…/noa-remote-file-<id>/image.png"}` / result: `{}`
+
+- Puts the image on the host's general clipboard as a PNG, in place of what is there.
+- `path` is one that `noa.storeFile` answered on the same connection. Any other path, and a file that is no PNG, returns `-32602`.
+- A Noa on macOS has the capability. Elsewhere the clipboard takes no image, and the method returns `-32603`.
+- It waits for the UI of the host: `-32009` after 2 seconds, and the image may still get there.
+
+`noa_ipc::Client` has `stat_file`, `read_whole_file`, `store_file` and `set_clipboard_image`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
 
 ### Repository widgets (capability `repoWidgetsV1`)
 
@@ -291,19 +471,42 @@ that cell without changing its width or cursor. These seed-only commands
 preserve cells created under different mode-2027 settings. Both client and
 server must use version 3; older versions are rejected during `noa.hello`.
 
-After the first-frame token handshake, every data message on `/attach` is binary and carries at most 64 KiB of application payload:
+After the first-frame token handshake, every data message on `/attach` is binary (but for the text frames of [acknowledged output](#acknowledged-output-capability-attachacknowledge)) and carries at most 64 KiB of application payload:
 
 - Server → client: a synthetic repaint VT seed split across as many messages as needed, one empty binary seed terminator, then lossless PTY output in order. The terminator is a boundary marker and contributes no VT bytes.
 - Client → server: raw terminal input bytes, split across as many messages as needed while preserving byte order. Arrow keys, control sequences, mouse reports, paste bytes, and escape timing are not converted to text or JSON.
 
-The seed reconstructs the visible grid and terminal modes; it intentionally excludes scrollback and the window title. Fetch scrollback independently with `noa.getText` (`source=scrollback`) or `noa.getGrid`, and use `Panel.name` for the title. The server buffers output behind the seed boundary and uses a dedicated byte-counted 1 MiB queue. If output remains backpressured for 2 seconds, the raw channel disconnects rather than dropping bytes. A client should re-run `noa.attach` and apply the new seed; it must not replay input queued for a previous attach generation.
+The seed reconstructs the visible grid and terminal modes; it intentionally excludes scrollback and the window title. Fetch scrollback independently with `noa.getText` (`source=scrollback`) or `noa.getGrid`, and use `Panel.name` for the title. For a client that does not acknowledge output, the server buffers output behind the seed boundary and uses a dedicated byte-counted 1 MiB queue. If output remains backpressured for 2 seconds, the raw channel disconnects rather than dropping bytes. A client should re-run `noa.attach` and apply the new seed; it must not replay input queued for a previous attach generation.
+
+### Acknowledged output (capability `attachAcknowledge`)
+
+A channel reserved with `acknowledge` does not hold the program back, unless the pane holds a picture or its output carries a control string that no repaint restores. Two kinds of text frame are added; all raw bytes stay binary.
+
+- Client → server: `{"applied":<n>}`, the total of raw bytes that the client has applied to its terminal since the channel opened, seeds included, the empty seed terminator and text frames not. The client sends it at the latest when it has applied 32 KiB more, and when it has applied everything that has arrived. It may apply a seed as a whole and acknowledge it then. With `"repaint":true` added, the frame also asks for a repaint. A client that leaves its screen as it is throws output away without acknowledging it, and counts it in the frame that asks for the repaint.
+- Server → client: `{"repaint":<n>,"cols":<c>,"rows":<r>}`. The next `n` raw bytes, in binary messages of at most 64 KiB and without a terminator, are a fresh seed taken at `c` × `r` cells. Live output follows from exactly that point.
+
+Output goes out without waiting while no more than 64 KiB are queued or sent without an acknowledgement. Beyond that, and when the client asks for a repaint, new output is dropped for this client. Once no more than 32 KiB are unacknowledged, the server sends a repaint, at most one per 50 ms, and this repeats while the program goes on. A repaint begins with RIS and carries the title, modes and task progress. What the dropped output asked for (bell, notifications, clipboard, pictures) is lost. A pane holds a picture while chunks of a Kitty transfer arrive, and while either screen stores an image or a placement, visible or not; a reset, a deletion or an eviction ends it. Output of such a pane is not dropped, unless the client has asked for a repaint; nor is a chunk that contains any part of a control string that no repaint restores (OSC 52, OSC 5522, OSC 1337, any DCS, any APC), or that ends before the kind of a string can be told, nor the chunk directly after one that contains part of such a string. So a clipboard write in several packets arrives as a whole, unless the program mixes more than a chunk of other output into its packets while the client is more than 64 KiB behind. Both are queued up to 1 MiB, and then the program waits for at most 2 seconds, as for a client that does not acknowledge. Every other string (links, titles, notifications, marks) is dropped like text. A client whose output is already being dropped when the picture or the string comes still gets its repaint, and what the string asked for can be lost. After a repaint, a program that places a picture again by its ID without transferring it can leave later text and the cursor in other cells at the client than at the server, until it redraws. The seed-only commands above count only inside a seed.
+
+A repaint stands for the whole terminal, like the seed of a new channel: its RIS empties the history of the client, which fetches the scrollback again once output is quiet. Until then a change of the pane's size can move other rows into view at the server than at the client, so the client asks for a repaint after `noa.resizePane`.
+
+An `applied` frame that is malformed, goes back, or claims more than was sent (a message counts once the server has written all of it) closes the WebSocket with code `1002` and the reason `invalid attach acknowledgement`. A client may take any time to acknowledge. Input is delivered in every one of these states. A client refuses a repaint whose size `noa.resizePane` would not accept.
+
+### Position of a seed (capability `styledHistoryV1`)
+
+On a channel reserved with `acknowledge` and `history`, the server tells with each seed which row of the pane comes right after its history, taken at the same moment as the seed: `{"space":"12","end":5230}`, where `space` names a numbering of rows and `end` is the number of the top row of the primary screen. [`noa.getHistory`](#noagethistory-requires-read-capability-styledhistoryv1) takes both.
+
+- First seed: one text frame `{"history":{"space":"12","end":5230}}` before the binary messages of the seed.
+- Repaint: the member `"history"` in the frame that announces it.
+
+### Limits
 
 Client-to-PTY input is also bounded end to end: at most 8 MiB per pane may be
 pending across the attach, IO, and PTY-writer queues, with small messages
-charged at least 1 KiB to bound container overhead. Exceeding that budget
-disconnects the raw channel instead of retaining unbounded input.
+charged at least 1 KiB to bound container overhead. While a message does not
+fit, the server reads no further input from the raw channel; after 5 seconds
+without room it disconnects instead of retaining unbounded input.
 
-Closing a raw WebSocket tears down only the attach subscription. Attach connections share the server's global 32-connection limit with control connections.
+Closing a raw WebSocket tears down only the attach subscription. Attach connections share the server's connection limit (32 by default) with control connections.
 
 ## 7. Notifications (server → client)
 
@@ -322,6 +525,18 @@ Delivers **only the Panels that changed or were added** when panel metadata chan
 ```
 
 Delivers panel-output updates as **only the visible rows that changed, coalesced at ≥16ms intervals** (with color runs). `coordinateGeneration` and `Row.row` use the same coordinate space as `noa.getGrid`. Ignore the lines and refetch the tail if the generation differs from the cached grid. Treat each row as a full replacement, not a patch.
+
+### noa.layout
+
+```json
+{"jsonrpc":"2.0","method":"noa.layout","params":{"windows":[WindowLayout],"removedWindowGroupIds":["3"],"dropped":false}}
+```
+
+Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. The windows that a pane or tab leaves and comes to arrive in one notification. A newer layout of a window replaces one still queued for the connection. When panes moved between the windows of the queued notification, its other windows are sent together with the newer layout.
+
+With `paneIds` on the subscription, only those panes appear: a split with one visible side is replaced by that side, and a tab whose split panes are all hidden is left out together with its floats. A window the connection knows from `noa.windows.list` or an earlier `noa.layout` is listed in `removedWindowGroupIds` once: when the last of those panes leaves its splits, when the last of them leaves its floats and none is in its splits, or when it closes with one of them. No other window that is gone is listed. The `path` of a `setRatio` counts from the unfiltered tree, which `noa.windows.list` returns.
+
+`"dropped":true` means an older layout was lost: call `noa.windows.list` again. It is set only for a lost layout, and arrives in a `noa.layout` of its own, with no windows, when no other layout is queued.
 
 ### The dropped marker
 
@@ -389,15 +604,20 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32004` | panel disappeared mid-execution |
 | `-32005` | payload exceeded (request/response) |
 | `-32006` | protocolVersion major mismatch |
-| `-32007` | attach conflict (the pane already has a reserved or active attach) |
+| `-32007` | attach conflict (the pane already has a reserved or active attach); from `noa.attach`, `data.takeover` is `true` when the request can be repeated with `takeover`, and `data.holder` is the owner's device name if known; from `noa.resizePane`, `data.takenOver` is `true` when a takeover ended the caller's lease |
 | `-32008` | attach handshake failure |
 | `-32009` | outcome unknown: a UI request got no result within 2 seconds, a widget service request within 4 seconds, or a widget state was published but directory sync failed; the operation may have taken effect |
-| `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written |
-| `-32011` | limit reached: a spawn over its `maxChildren` |
+| `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written. `noa.windows.list` on a connection the app has not listed its windows for yet: try again |
+| `-32011` | limit reached: a spawn over its `maxChildren`, a layout change that needs room for one more pane or float, or a `noa.storeFile` beyond 4 unfinished files |
+| `-32018` | unsupported: the server does not have the capability this method needs |
 | `-32019` | widget conflict: stale revision, changed request payload, another consumer, or incompatible lifecycle |
 | `-32020` | widget instance or owner pane not found |
+| `-32021` | stale layout revision; `data.revision` is the window's current one |
+| `-32022` | busy: something is open at the host in a tab that `movePane`, `swapPanes` or `moveTabToNewWindow` concerns; nothing changed |
+| `-32023` | last pane: `closePane` or `closeTab` would leave no tab open at the host; nothing closed |
+| `-32024` | `closePane` or `closeTab` needs a confirmation; `data.panes` lists what would end, and nothing closed |
 
-WebSocket close codes: `1008` (an `Origin` that is not allowed, or an attach handshake failure), `1009` (a frame or message over the size limit), `1013` (the connection limit).
+WebSocket close codes: `1002` (an invalid attach acknowledgement), `1008` (an `Origin` that is not allowed, an attach handshake failure, or an attach taken over by another client), `1009` (a frame or message over the size limit), `1013` (the connection limit).
 
 ## 10. Full session example
 
@@ -423,6 +643,6 @@ WebSocket close codes: `1008` (an `Origin` that is not allowed, or an attach han
 - [ ] Handle omitted `fg`/`bg` and the conditional presence of `truncated`/`dropped`/`hasMore`
 - [ ] Redo hello on reconnect (subscriptions are lost per-connection)
 - [ ] Keep the attach token out of URLs, logs, error text, and persisted session state
-- [ ] Treat `/attach` as binary-only; re-attach and re-seed after any disconnect
+- [ ] Treat `/attach` as binary-only unless you asked for `acknowledge`; re-attach and re-seed after any disconnect
 - [ ] Do not buffer or replay user input across attach generations
 - [ ] Drain locally generated terminal replies without forwarding them to the remote attach channel

@@ -3,7 +3,27 @@
 use crate::auto_approve::AutoApproveSignature;
 use crate::session_store::{SessionCardId, SessionDelta};
 use crate::{AppCommand, split_tree::PaneId};
+use noa_ipc::HostFile;
+use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
+
+pub(crate) struct EventLoopIsGone;
+
+pub(crate) trait EventPort: Clone + Send + Sync + 'static {
+    fn send_event(&self, event: UserEvent) -> Result<(), EventLoopIsGone>;
+}
+
+impl EventPort for EventLoopProxy<UserEvent> {
+    fn send_event(&self, event: UserEvent) -> Result<(), EventLoopIsGone> {
+        Self::send_event(self, event).map_err(|_| EventLoopIsGone)
+    }
+}
+
+impl EventPort for crate::ipc_bridge::EventSink {
+    fn send_event(&self, event: UserEvent) -> Result<(), EventLoopIsGone> {
+        self(event).then_some(()).ok_or(EventLoopIsGone)
+    }
+}
 
 /// Events posted from the io thread to the winit event loop via
 /// [`winit::event_loop::EventLoopProxy`].
@@ -131,6 +151,10 @@ pub enum UserEvent {
     RemoteRequestCompleted {
         request_id: u64,
     },
+    RemoteListIsOld {
+        window_id: WindowId,
+        pane_id: PaneId,
+    },
     /// Deferred focus restore after a macOS native-tab close. Calling
     /// `focus_window()` synchronously from `close_tab` collides with AppKit
     /// still transferring key/firstResponder to the sibling tab, leaving the
@@ -162,6 +186,69 @@ pub enum UserEvent {
     /// `discussion.open`) exited unsuccessfully; the text says why, for a
     /// toast.
     HelperProgramFailed(String),
+    RemoteHost(RemoteHostEvent),
+    RemoteViewer(RemoteViewerEvent),
+    HostFile(HostFileEvent),
+    MirrorHeard,
+    HostTransferEnded {
+        window_id: WindowId,
+        pane_id: PaneId,
+        transfer: u64,
+        outcome: Result<Vec<String>, String>,
+    },
+    RemoteDevices(RemoteDevicesEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteViewerEvent {
+    Changed,
+    ApprovalFailed(String),
+    LinkFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostFileEvent {
+    Answered {
+        pane: PaneId,
+        written: WrittenPath,
+        file: Option<HostFile>,
+    },
+    FetchIsSlow {
+        pane: PaneId,
+        path: String,
+        notice: String,
+    },
+    FetchEnded {
+        pane: PaneId,
+        path: String,
+        problem: Option<String>,
+    },
+    NotOpened {
+        pane: PaneId,
+        problem: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WrittenPath {
+    pub cwd: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteHostEvent {
+    Notice {
+        run: u64,
+        notice: noa_remote::host::Notice,
+    },
+    SessionsChanged,
+    SystemWoke,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteDevicesEvent {
+    KeyRead(Result<noa_remote::trust::Fingerprint, String>),
+    StoreChanged,
 }
 
 /// How a pane's child exited: how long it ran and, when it reported one, its

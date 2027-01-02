@@ -511,6 +511,7 @@ fn reconnect_restores_panes_without_duplicates_or_expanding_scopes() {
             allowed_scopes: scopes,
             hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         Arc::new(ReadOnlyPanels(Arc::new(vec![panel]))),
         noa_ipc::Broadcaster::new(),

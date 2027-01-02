@@ -3,30 +3,47 @@
 //! This module intentionally contains no reconnect policy or UI state. The
 //! application owns those concerns while reusing this typed, sync transport.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
-use crate::attach::{ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES};
-use crate::auth::ScopeSet;
-use crate::protocol::{
-    AttachResult, EventKind, GetTextResult, HelloResult, ListPanelsResult, PaneIdResult, Panel,
-    PanelField, SpawnConfig, SpawnParams, SplitDirection, SplitPlacement, TextSource,
-    UpdateSubscriptionParams, WireId,
+use crate::attach::{
+    ATTACH_ACKNOWLEDGE_EVERY_BYTES, ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES,
 };
-use crate::server::ATTACH_HANDSHAKE_CLOSE_REASON;
+use crate::auth::ScopeSet;
+use crate::error::ErrorCode;
+use crate::history::{CAPABILITY_STYLED_HISTORY_V1, HistoryPosition};
+use crate::layout::{
+    ApplyLayoutParams, ClosingPane, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
+};
+use crate::protocol::{
+    AttachAcknowledgement, AttachConflictData, AttachParams, AttachRepaint, AttachResult,
+    AttachSeedHistory, CAPABILITY_ATTACH_ACKNOWLEDGE, EventKind, GetTextResult, HelloResult,
+    LeaseLostData, ListPanelsResult, PaneColors, PaneIdResult, Panel, PanelField, SpawnConfig,
+    SpawnParams, SplitDirection, SplitPlacement, TakeAsksParams, TextSource,
+    UpdateSubscriptionParams, WireId, is_grid_size, parse_attach_frame,
+};
+#[cfg(unix)]
+use crate::rest::has_something_to_read_within;
+use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocket<PacedStream>;
 
 /// Default raw-socket poll bound used by a dedicated sync connection-manager
 /// thread. It keeps input/resize/shutdown command handling responsive without
@@ -34,8 +51,9 @@ type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 pub const DEFAULT_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTACH_SEED_TIMEOUT: Duration = Duration::from_secs(10);
+const SHORTEST_READ_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 // The server sends a capped `getText` response (up to ~1 MiB after JSON
 // wrapping) as a single unfragmented text frame, so the frame bound must be
@@ -43,6 +61,8 @@ const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 // rejected on receipt.
 pub(crate) const MAX_WS_FRAME_SIZE: usize = MAX_WS_MESSAGE_SIZE;
 const ATTACH_PATH: &str = "/attach";
+#[cfg(unix)]
+const UNIX_SOCKET_ORIGIN: &str = "ws://localhost";
 
 /// Largest `text` one `noa.sendText` may carry, measured as its JSON-encoded
 /// string (`serde_json::to_string(text)`, quotes and escapes included). The
@@ -68,6 +88,11 @@ pub enum Notification {
         removed_pane_ids: Vec<u64>,
         dropped: bool,
     },
+    Layout {
+        windows: Vec<WindowLayout>,
+        removed_window_group_ids: Vec<u64>,
+        dropped: bool,
+    },
     /// Any other notification (`noa.output`, …), by method name.
     Other { method: String, dropped: bool },
 }
@@ -75,13 +100,25 @@ pub enum Notification {
 impl Notification {
     pub fn dropped(&self) -> bool {
         match self {
-            Self::StateChanged { dropped, .. } | Self::Other { dropped, .. } => *dropped,
+            Self::StateChanged { dropped, .. }
+            | Self::Layout { dropped, .. }
+            | Self::Other { dropped, .. } => *dropped,
         }
     }
 
     fn mark_dropped(&mut self) {
         match self {
-            Self::StateChanged { dropped, .. } | Self::Other { dropped, .. } => *dropped = true,
+            Self::StateChanged { dropped, .. }
+            | Self::Layout { dropped, .. }
+            | Self::Other { dropped, .. } => *dropped = true,
+        }
+    }
+
+    fn lost_layouts() -> Self {
+        Self::Layout {
+            windows: Vec::new(),
+            removed_window_group_ids: Vec::new(),
+            dropped: true,
         }
     }
 }
@@ -102,6 +139,163 @@ fn board_tab_params(
     params
 }
 
+enum Stream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl Stream {
+    fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_read_timeout(Some(timeout)),
+            #[cfg(unix)]
+            Self::Unix(stream) => accept_disconnected_peer(stream.set_read_timeout(Some(timeout))),
+        }
+    }
+
+    #[cfg(unix)]
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(stream) => stream.as_raw_fd(),
+            Self::Unix(stream) => stream.as_raw_fd(),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_write_timeout(Some(timeout)),
+            #[cfg(unix)]
+            Self::Unix(stream) => accept_disconnected_peer(stream.set_write_timeout(Some(timeout))),
+        }
+    }
+}
+
+/// XNU's `sosetoptlock` answers EINVAL for a Unix socket whose peer has
+/// closed, although the data the peer sent first is still there to read.
+#[cfg(unix)]
+fn accept_disconnected_peer(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
+impl io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+        }
+    }
+}
+
+struct PacedStream {
+    stream: Stream,
+    read_timeout: Duration,
+    waits_for_bytes: bool,
+    has_read_all: bool,
+}
+
+impl PacedStream {
+    fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.read_timeout = timeout;
+        self.stream.set_read_timeout(timeout)
+    }
+}
+
+/// On macOS 26, a recv(2) that begins while either end of its Unix socket calls
+/// shutdown(2) can sleep on, as `ssh -L` shuts its end when the host has closed.
+/// A poll(2) before it does not.
+impl io::Read for PacedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            let patience = if self.waits_for_bytes {
+                self.read_timeout
+            } else {
+                Duration::ZERO
+            };
+            if !has_something_to_read_within(self.stream.fd(), patience) {
+                self.has_read_all = true;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+        let read = self.stream.read(buf);
+        self.has_read_all = read.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        });
+        read
+    }
+}
+
+impl io::Write for PacedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+enum Endpoint {
+    Tcp {
+        origin: (String, u16),
+    },
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl Endpoint {
+    fn open_attach(&self, attach_url: &str, timeout: Duration) -> Result<Socket, ClientError> {
+        match self {
+            Self::Tcp { .. } => connect_websocket(attach_url, timeout),
+            #[cfg(unix)]
+            Self::Unix(path) => {
+                let deadline = Instant::now() + timeout;
+                unix_websocket(open_unix_by(path, deadline)?, ATTACH_PATH, deadline)
+            }
+        }
+    }
+
+    fn validate_attach_url(&self, attach_url: &str) -> Result<(), ClientError> {
+        match self {
+            Self::Tcp { origin } => validate_attach_url(attach_url, origin),
+            #[cfg(unix)]
+            Self::Unix(_) => validate_attach_path(attach_url),
+        }
+    }
+}
+
+enum NotificationRead {
+    Kept,
+    Skipped,
+    Idle,
+}
+
 /// A connected JSON-RPC control client. Reconnect/backoff belongs to
 /// `noa-app`; this type represents one live transport attempt.
 /// Requests that exceed the server's frame limit are rejected locally with
@@ -114,10 +308,15 @@ pub struct Client {
     server_version: String,
     /// `noa.hello`'s `capabilities` (empty from a server predating them).
     capabilities: Vec<String>,
-    control_origin: (String, u16),
+    home_dir: Option<String>,
+    endpoint: Endpoint,
     /// Notifications that arrived while a request waited for its response.
     notifications: VecDeque<Notification>,
     notifications_dropped: bool,
+    layouts_dropped: bool,
+    newest_attach_tokens: HashMap<u64, String>,
+    unreadable_message: bool,
+    request_timeout: Duration,
 }
 
 impl Client {
@@ -135,6 +334,58 @@ impl Client {
         )
     }
 
+    #[cfg(unix)]
+    pub fn connect_unix(
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+    ) -> Result<Self, ClientError> {
+        require_token(token)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let stream = open_unix_by(path, deadline)?;
+        let timeout = CONTROL_REQUEST_TIMEOUT;
+        Self::hello_over_unix(stream, path, token, requested_scopes, deadline, timeout)
+    }
+
+    #[cfg(unix)]
+    pub fn open_unix(path: &Path, timeout: Duration) -> Result<UnixStream, ClientError> {
+        open_unix_by(path, Instant::now() + timeout)
+    }
+
+    #[cfg(unix)]
+    pub fn connect_unix_over(
+        stream: UnixStream,
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+        timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        require_token(token)?;
+        let deadline = Instant::now() + timeout;
+        let mut client =
+            Self::hello_over_unix(stream, path, token, requested_scopes, deadline, timeout)?;
+        client.request_timeout = timeout;
+        Ok(client)
+    }
+
+    #[cfg(unix)]
+    fn hello_over_unix(
+        stream: UnixStream,
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+        deadline: Instant,
+        request_timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        Self::hello(
+            unix_websocket(stream, "/", deadline)?,
+            Endpoint::Unix(path.to_path_buf()),
+            token,
+            requested_scopes,
+            request_timeout,
+        )
+    }
+
     fn connect_with_timeouts(
         control_url: &str,
         token: &str,
@@ -142,13 +393,25 @@ impl Client {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, ClientError> {
-        if token.trim().is_empty() {
-            return Err(ClientError::InvalidInput(
-                "control token must not be empty".to_string(),
-            ));
-        }
-        let control_origin = websocket_origin(control_url)?;
-        let mut socket = connect_websocket(control_url, connect_timeout)?;
+        require_token(token)?;
+        let origin = websocket_origin(control_url)?;
+        let socket = connect_websocket(control_url, connect_timeout)?;
+        Self::hello(
+            socket,
+            Endpoint::Tcp { origin },
+            token,
+            requested_scopes,
+            request_timeout,
+        )
+    }
+
+    fn hello(
+        mut socket: Socket,
+        endpoint: Endpoint,
+        token: &str,
+        requested_scopes: ScopeSet,
+        request_timeout: Duration,
+    ) -> Result<Self, ClientError> {
         set_socket_io_timeout(&mut socket, request_timeout)?;
         let mut client = Client {
             socket,
@@ -157,9 +420,14 @@ impl Client {
             server_instance_id: String::new(),
             server_version: String::new(),
             capabilities: Vec::new(),
-            control_origin,
+            home_dir: None,
+            endpoint,
             notifications: VecDeque::new(),
             notifications_dropped: false,
+            layouts_dropped: false,
+            newest_attach_tokens: HashMap::new(),
+            unreadable_message: false,
+            request_timeout: CONTROL_REQUEST_TIMEOUT,
         };
         let result: HelloResult = client.request_with_timeout(
             "noa.hello",
@@ -179,6 +447,7 @@ impl Client {
         client.server_instance_id = result.server_instance_id;
         client.server_version = result.server_version;
         client.capabilities = result.capabilities;
+        client.home_dir = result.home_dir;
         Ok(client)
     }
 
@@ -200,9 +469,26 @@ impl Client {
         &self.server_version
     }
 
+    pub fn home_dir(&self) -> Option<&str> {
+        self.home_dir.as_deref()
+    }
+
     pub fn list_panels(&mut self) -> Result<Vec<Panel>, ClientError> {
         let result: ListPanelsResult = self.request("noa.listPanels", serde_json::json!({}))?;
         Ok(result.panels)
+    }
+
+    pub fn list_windows(&mut self) -> Result<Vec<WindowLayout>, ClientError> {
+        let result: WindowsListResult = self.request("noa.windows.list", serde_json::json!({}))?;
+        Ok(result.windows)
+    }
+
+    pub fn apply_layout(
+        &mut self,
+        params: &ApplyLayoutParams,
+    ) -> Result<LayoutApplied, ClientError> {
+        params.validate().map_err(ClientError::InvalidInput)?;
+        self.request("noa.layout.apply", params)
     }
 
     pub fn get_text(
@@ -515,58 +801,151 @@ impl Client {
                 return Ok(None);
             }
             set_socket_read_timeout(&mut self.socket, remaining)?;
-            match self.socket.read() {
-                Ok(Message::Text(text)) => {
-                    let value: Value = serde_json::from_str(&text).map_err(|_| {
-                        ClientError::Protocol("control message is not valid JSON".to_string())
-                    })?;
-                    // A late response to a request that already gave up has
-                    // no owner left; skip it.
-                    if let Ok(notification) = parse_notification(value) {
+            match self.read_notification()? {
+                NotificationRead::Kept => return Ok(self.pop_notification()),
+                NotificationRead::Skipped => {}
+                NotificationRead::Idle => return Ok(None),
+            }
+        }
+    }
+
+    pub fn received_notification(&mut self) -> Result<Option<Notification>, ClientError> {
+        set_socket_read_timeout(&mut self.socket, SHORTEST_READ_TIMEOUT)?;
+        loop {
+            if std::mem::take(&mut self.unreadable_message) {
+                return Err(ClientError::Protocol(
+                    "control message is neither a notification nor an answer".to_string(),
+                ));
+            }
+            if let Some(notification) = self.pop_notification() {
+                return Ok(Some(notification));
+            }
+            if let NotificationRead::Idle = self.read_notification()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub fn discard_received_notifications(&mut self) {
+        self.notifications.clear();
+        self.notifications_dropped = false;
+        self.layouts_dropped = false;
+        self.unreadable_message = false;
+    }
+
+    fn read_notification(&mut self) -> Result<NotificationRead, ClientError> {
+        match self.socket.read() {
+            Ok(Message::Text(text)) => {
+                let value: Value = serde_json::from_str(&text).map_err(|_| {
+                    ClientError::Protocol("control message is not valid JSON".to_string())
+                })?;
+                // A late response to a request that already gave up has
+                // no owner left; skip it.
+                match parse_notification(value) {
+                    Ok(notification) => {
                         self.push_notification(notification);
-                        return Ok(self.pop_notification());
+                        Ok(NotificationRead::Kept)
+                    }
+                    Err(value) => {
+                        self.unreadable_message |= !is_answer(value);
+                        Ok(NotificationRead::Skipped)
                     }
                 }
-                Ok(Message::Ping(payload)) => self
-                    .socket
-                    .send(Message::Pong(payload))
-                    .map_err(ClientError::transport)?,
-                Ok(Message::Pong(_)) => {}
-                Ok(Message::Close(frame)) => return Err(ClientError::closed(frame)),
-                Ok(_) => {
-                    return Err(ClientError::Protocol(
-                        "control channel received a non-text data frame".to_string(),
-                    ));
-                }
-                Err(tungstenite::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(ClientError::transport(error)),
             }
+            Ok(Message::Ping(payload)) => {
+                self.socket
+                    .send(Message::Pong(payload))
+                    .map_err(ClientError::transport)?;
+                Ok(NotificationRead::Skipped)
+            }
+            Ok(Message::Pong(_)) => Ok(NotificationRead::Skipped),
+            Ok(Message::Close(frame)) => Err(ClientError::closed(frame)),
+            Ok(_) => Err(ClientError::Protocol(
+                "control channel received a non-text data frame".to_string(),
+            )),
+            Err(tungstenite::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(NotificationRead::Idle)
+            }
+            Err(error) => Err(ClientError::transport(error)),
         }
     }
 
     fn push_notification(&mut self, notification: Notification) {
         if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
-            self.notifications.pop_front();
-            self.notifications_dropped = true;
+            match self.notifications.pop_front() {
+                Some(Notification::Layout { .. }) => self.layouts_dropped = true,
+                _ => self.notifications_dropped = true,
+            }
         }
         self.notifications.push_back(notification);
     }
 
     fn pop_notification(&mut self) -> Option<Notification> {
+        if std::mem::take(&mut self.layouts_dropped) {
+            return Some(Notification::lost_layouts());
+        }
         let mut notification = self.notifications.pop_front()?;
-        if std::mem::take(&mut self.notifications_dropped) {
+        if !matches!(notification, Notification::Layout { .. })
+            && std::mem::take(&mut self.notifications_dropped)
+        {
             notification.mark_dropped();
         }
         Some(notification)
     }
 
     pub fn reserve_attach(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.request("noa.attach", serde_json::json!({ "paneId": WireId(pane) }))
+        self.reserve(attach_params(pane, false))
+    }
+
+    /// [`Self::reserve_attach`] for a pane that may have an owner, whose raw
+    /// channel then ends with [`ClientError::AttachTakenOver`]. A server that
+    /// predates takeover answers [`ClientError::AttachHeld`].
+    pub fn reserve_attach_takeover(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
+        self.reserve(attach_params(pane, true))
+    }
+
+    pub fn reserve_attach_acknowledged_if_supported(
+        &mut self,
+        pane: u64,
+        takeover: bool,
+    ) -> Result<AttachResult, ClientError> {
+        self.reserve(AttachParams {
+            acknowledge: self.has_capability(CAPABILITY_ATTACH_ACKNOWLEDGE),
+            ..attach_params(pane, takeover)
+        })
+    }
+
+    pub fn reserve_attach_with_history_if_supported(
+        &mut self,
+        pane: u64,
+        takeover: bool,
+    ) -> Result<AttachResult, ClientError> {
+        self.reserve(AttachParams {
+            acknowledge: self.has_capability(CAPABILITY_ATTACH_ACKNOWLEDGE),
+            history: self.has_capability(CAPABILITY_STYLED_HISTORY_V1),
+            ..attach_params(pane, takeover)
+        })
+    }
+
+    fn reserve(&mut self, params: AttachParams) -> Result<AttachResult, ClientError> {
+        let pane = params.pane_id.0;
+        let reservation: AttachResult =
+            self.request("noa.attach", params)
+                .map_err(|error| match error {
+                    ClientError::Rpc { code, .. } if code == ErrorCode::AttachConflict.code() => {
+                        ClientError::AttachHeld {
+                            holder: None,
+                            can_take_over: false,
+                        }
+                    }
+                    error => error,
+                })?;
+        self.newest_attach_tokens
+            .insert(pane, reservation.attach_token.clone());
+        Ok(reservation)
     }
 
     pub fn attach(&mut self, pane: u64) -> Result<AttachClient, ClientError> {
@@ -575,18 +954,27 @@ impl Client {
     }
 
     /// Opens the raw channel for a lease already obtained with
-    /// [`Self::reserve_attach`]. The reservation remains owned by this control
-    /// connection, and a failed raw handshake releases it before returning.
+    /// [`Self::reserve_attach`] or [`Self::reserve_attach_takeover`]. The
+    /// reservation remains owned by this control connection, and a failed raw
+    /// handshake releases it before returning, but not a newer reservation.
     pub fn open_reserved_attach(
         &mut self,
         pane: u64,
         reservation: &AttachResult,
     ) -> Result<AttachClient, ClientError> {
-        validate_attach_url(&reservation.attach_url, &self.control_origin)?;
-        match AttachClient::connect(pane, reservation) {
+        self.endpoint.validate_attach_url(&reservation.attach_url)?;
+        let opened = self
+            .endpoint
+            .open_attach(&reservation.attach_url, CONNECT_TIMEOUT)
+            .and_then(|socket| {
+                AttachClient::redeem(pane, reservation, socket, ATTACH_SEED_TIMEOUT)
+            });
+        match opened {
             Ok(client) => Ok(client),
             Err(err) => {
-                let _ = self.detach(pane);
+                if self.newest_attach_tokens.get(&pane) == Some(&reservation.attach_token) {
+                    let _ = self.detach(pane);
+                }
                 Err(err)
             }
         }
@@ -612,6 +1000,16 @@ impl Client {
         )
     }
 
+    pub fn take_asks(&mut self, pane: u64, colors: &PaneColors) -> Result<(), ClientError> {
+        self.request_ok(
+            "noa.takeAsks",
+            TakeAsksParams {
+                pane_id: WireId(pane),
+                colors: colors.clone(),
+            },
+        )
+    }
+
     pub fn close_pane(&mut self, pane: u64) -> Result<(), ClientError> {
         self.request_ok(
             "noa.closePane",
@@ -634,10 +1032,10 @@ impl Client {
         method: &str,
         params: impl Serialize,
     ) -> Result<T, ClientError> {
-        self.request_with_timeout(method, params, CONTROL_REQUEST_TIMEOUT)
+        self.request_with_timeout(method, params, self.request_timeout)
     }
 
-    fn request_with_timeout<T: DeserializeOwned>(
+    pub(crate) fn request_with_timeout<T: DeserializeOwned>(
         &mut self,
         method: &str,
         params: impl Serialize,
@@ -693,7 +1091,10 @@ impl Client {
                     }
                     // Notifications and responses for a different owner are
                     // outside this request's contract.
-                    ResponseStep::Skip => {}
+                    ResponseStep::Skip => {
+                        self.unreadable_message |=
+                            !serde_json::from_str(&text).is_ok_and(is_answer);
+                    }
                     ResponseStep::Done(result) => return result,
                 },
                 Message::Ping(payload) => self
@@ -719,10 +1120,27 @@ pub struct AttachClient {
     pane: u64,
     socket: Socket,
     seed: Vec<u8>,
+    seed_history: Option<HistoryPosition>,
     /// Set when `poll_raw` silently drains a `Pong` frame. `take_pong`
     /// exposes it as a one-shot liveness signal for a caller-driven
     /// heartbeat; ordinary raw output never touches this flag.
     pong_received: bool,
+    acknowledges: bool,
+    applied_bytes: u64,
+    acknowledged_bytes: u64,
+    arriving_repaint: Option<(AttachRepaint, Vec<u8>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttachOutput {
+    Live(Vec<u8>),
+    RepaintAnnounced,
+    Repaint {
+        seed: Vec<u8>,
+        cols: u16,
+        rows: u16,
+        history: Option<HistoryPosition>,
+    },
 }
 
 impl AttachClient {
@@ -737,7 +1155,16 @@ impl AttachClient {
         seed_timeout: Duration,
     ) -> Result<Self, ClientError> {
         validate_attach_path(&reservation.attach_url)?;
-        let mut socket = connect_websocket(reservation.attach_url.as_str(), connect_timeout)?;
+        let socket = connect_websocket(reservation.attach_url.as_str(), connect_timeout)?;
+        Self::redeem(pane, reservation, socket, seed_timeout)
+    }
+
+    fn redeem(
+        pane: u64,
+        reservation: &AttachResult,
+        mut socket: Socket,
+        seed_timeout: Duration,
+    ) -> Result<Self, ClientError> {
         set_socket_io_timeout(&mut socket, seed_timeout)?;
         let seed_deadline = Instant::now() + seed_timeout;
         socket
@@ -745,14 +1172,20 @@ impl AttachClient {
                 reservation.attach_token.as_bytes().to_vec(),
             ))
             .map_err(ClientError::transport)?;
-        let seed = read_raw_frame_until(&mut socket, seed_deadline)?;
+        let (seed, seed_history) =
+            read_first_seed_until(&mut socket, reservation.history, seed_deadline)?;
         set_socket_read_timeout(&mut socket, DEFAULT_ATTACH_POLL_TIMEOUT)?;
         set_socket_write_timeout(&mut socket, CONTROL_REQUEST_TIMEOUT)?;
         Ok(AttachClient {
             pane,
             socket,
             seed,
+            seed_history,
             pong_received: false,
+            acknowledges: reservation.acknowledge,
+            applied_bytes: 0,
+            acknowledged_bytes: 0,
+            arriving_repaint: None,
         })
     }
 
@@ -762,6 +1195,10 @@ impl AttachClient {
 
     pub fn seed(&self) -> &[u8] {
         &self.seed
+    }
+
+    pub fn seed_history(&self) -> Option<HistoryPosition> {
+        self.seed_history
     }
 
     pub fn take_seed(&mut self) -> Vec<u8> {
@@ -778,21 +1215,153 @@ impl AttachClient {
     }
 
     pub fn read_raw(&mut self) -> Result<Vec<u8>, ClientError> {
-        read_raw_frame(&mut self.socket)
+        loop {
+            if let Some(bytes) = self.poll_raw()? {
+                return Ok(bytes);
+            }
+        }
     }
 
     /// Polls for one raw output frame. A socket read timeout is an idle poll,
     /// returned as `Ok(None)`; it is not a disconnect. This is the intended
     /// seam for a sync dedicated thread that must also service app commands.
     pub fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        Ok(match self.poll_output()? {
+            Some(AttachOutput::Live(bytes) | AttachOutput::Repaint { seed: bytes, .. }) => {
+                Some(bytes)
+            }
+            Some(AttachOutput::RepaintAnnounced) | None => None,
+        })
+    }
+
+    pub fn poll_output(&mut self) -> Result<Option<AttachOutput>, ClientError> {
         match poll_raw_frame(&mut self.socket)? {
-            RawPollEvent::Data(bytes) => Ok(Some(bytes)),
+            RawPollEvent::Data(bytes) => self.sort(bytes),
+            RawPollEvent::Text(text) => {
+                self.expect_repaint(&text)?;
+                Ok(Some(AttachOutput::RepaintAnnounced))
+            }
             RawPollEvent::Pong => {
                 self.pong_received = true;
                 Ok(None)
             }
             RawPollEvent::Idle => Ok(None),
         }
+    }
+
+    fn expect_repaint(&mut self, text: &str) -> Result<(), ClientError> {
+        let announced = parse_attach_frame(text)
+            .filter(|_| self.acknowledges && self.arriving_repaint.is_none())
+            .filter(|repaint: &AttachRepaint| {
+                (1..=MAX_ATTACH_SEED_BYTES as u64).contains(&repaint.seed_bytes)
+                    && is_grid_size(repaint.cols, repaint.rows)
+            });
+        let Some(announced) = announced else {
+            return Err(ClientError::Protocol(
+                "attach channel received an unexpected text frame".to_string(),
+            ));
+        };
+        self.arriving_repaint = Some((announced, Vec::new()));
+        Ok(())
+    }
+
+    fn sort(&mut self, bytes: Vec<u8>) -> Result<Option<AttachOutput>, ClientError> {
+        let Some((announced, seed)) = &mut self.arriving_repaint else {
+            return Ok(Some(AttachOutput::Live(bytes)));
+        };
+        seed.extend_from_slice(&bytes);
+        let AttachRepaint {
+            seed_bytes,
+            cols,
+            rows,
+            history,
+        } = *announced;
+        match (seed.len() as u64).cmp(&seed_bytes) {
+            std::cmp::Ordering::Less => Ok(None),
+            std::cmp::Ordering::Equal => {
+                let seed = std::mem::take(seed);
+                self.arriving_repaint = None;
+                Ok(Some(AttachOutput::Repaint {
+                    seed,
+                    cols,
+                    rows,
+                    history,
+                }))
+            }
+            std::cmp::Ordering::Greater => Err(ClientError::Protocol(
+                "attach seed is longer than announced".to_string(),
+            )),
+        }
+    }
+
+    pub fn bytes_until_acknowledgement(&self) -> usize {
+        let unreported = self.applied_bytes - self.acknowledged_bytes;
+        ATTACH_ACKNOWLEDGE_EVERY_BYTES.saturating_sub(unreported) as usize
+    }
+
+    pub fn applied(&mut self, bytes: usize) -> Result<(), ClientError> {
+        self.applied_bytes += bytes as u64;
+        if self.bytes_until_acknowledgement() == 0 {
+            self.acknowledge()?;
+        }
+        Ok(())
+    }
+
+    pub fn acknowledge(&mut self) -> Result<(), ClientError> {
+        if self.applied_bytes == self.acknowledged_bytes {
+            return Ok(());
+        }
+        self.send_acknowledgement(false)
+    }
+
+    pub fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), ClientError> {
+        self.applied_bytes += unapplied_bytes as u64;
+        self.send_acknowledgement(true)
+    }
+
+    fn send_acknowledgement(&mut self, asks_for_a_repaint: bool) -> Result<(), ClientError> {
+        if !self.acknowledges {
+            self.acknowledged_bytes = self.applied_bytes;
+            return Ok(());
+        }
+        let acknowledgement = AttachAcknowledgement {
+            applied_bytes: self.applied_bytes,
+            asks_for_a_repaint,
+        };
+        let text = serde_json::to_string(&acknowledgement).expect("a number and a flag serialize");
+        self.socket
+            .send(Message::Text(text))
+            .map_err(ClientError::transport)?;
+        self.acknowledged_bytes = self.applied_bytes;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn received_raw(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        self.without_waiting(Self::poll_raw)
+    }
+
+    #[cfg(unix)]
+    pub fn received_output(&mut self) -> Result<Option<AttachOutput>, ClientError> {
+        self.without_waiting(Self::poll_output)
+    }
+
+    #[cfg(unix)]
+    fn without_waiting<T>(&mut self, poll: impl FnOnce(&mut Self) -> T) -> T {
+        self.socket.get_mut().waits_for_bytes = false;
+        let received = poll(self);
+        self.socket.get_mut().waits_for_bytes = true;
+        received
+    }
+
+    #[cfg(unix)]
+    pub fn socket_at_rest(&self) -> Option<RawFd> {
+        let PacedStream {
+            stream,
+            has_read_all,
+            ..
+        } = self.socket.get_ref();
+        has_read_all.then(|| stream.fd())
     }
 
     /// Sends an application-level `Ping` so a caller-driven heartbeat can
@@ -826,29 +1395,29 @@ impl AttachClient {
     }
 }
 
-fn read_raw_frame(socket: &mut Socket) -> Result<Vec<u8>, ClientError> {
-    loop {
-        if let RawPollEvent::Data(bytes) = poll_raw_frame(socket)? {
-            return Ok(bytes);
-        }
-    }
-}
-
 /// Outcome of one non-blocking-ish raw-attach socket poll. `Pong` is kept
 /// distinct from `Idle` so a caller-driven heartbeat (`AttachClient::take_pong`)
 /// can tell "the peer answered" from "nothing arrived before the timeout."
 enum RawPollEvent {
     Data(Vec<u8>),
+    Text(String),
     Pong,
     Idle,
 }
 
-fn read_raw_frame_until(socket: &mut Socket, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+fn read_first_seed_until(
+    socket: &mut Socket,
+    is_told_history: bool,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Option<HistoryPosition>), ClientError> {
     let mut seed = Vec::new();
+    let mut told = None;
     loop {
         set_socket_read_timeout(socket, remaining_until(deadline)?)?;
         match socket.read() {
-            Ok(Message::Binary(bytes)) if bytes.is_empty() => return Ok(seed),
+            Ok(Message::Binary(bytes)) if bytes.is_empty() => {
+                return Ok((seed, told));
+            }
             Ok(Message::Binary(bytes)) => {
                 let Some(next_len) = seed.len().checked_add(bytes.len()) else {
                     return Err(ClientError::Protocol(
@@ -868,6 +1437,12 @@ fn read_raw_frame_until(socket: &mut Socket, deadline: Instant) -> Result<Vec<u8
                 .map_err(ClientError::transport)?,
             Ok(Message::Pong(_)) => {}
             Ok(Message::Close(frame)) => return Err(ClientError::closed(frame)),
+            Ok(Message::Text(text)) if is_told_history && seed.is_empty() && told.is_none() => {
+                let AttachSeedHistory { history } = parse_attach_frame(&text).ok_or_else(|| {
+                    ClientError::Protocol("the history of a seed is unreadable".to_string())
+                })?;
+                told = Some(history);
+            }
             Ok(_) => {
                 return Err(ClientError::Protocol(
                     "attach channel received a non-binary data frame".to_string(),
@@ -890,6 +1465,7 @@ fn poll_raw_frame(socket: &mut Socket) -> Result<RawPollEvent, ClientError> {
     loop {
         match socket.read() {
             Ok(Message::Binary(bytes)) => return Ok(RawPollEvent::Data(bytes)),
+            Ok(Message::Text(text)) => return Ok(RawPollEvent::Text(text)),
             Ok(Message::Ping(payload)) => socket
                 .send(Message::Pong(payload))
                 .map_err(ClientError::transport)?,
@@ -911,26 +1487,23 @@ fn poll_raw_frame(socket: &mut Socket) -> Result<RawPollEvent, ClientError> {
     }
 }
 
-fn set_socket_read_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|error| ClientError::Transport(error.to_string())),
-        _ => Err(ClientError::InvalidInput(
-            "raw attach polling currently requires a ws:// endpoint".to_string(),
-        )),
+fn attach_params(pane: u64, takeover: bool) -> AttachParams {
+    AttachParams {
+        pane_id: WireId(pane),
+        takeover,
+        acknowledge: false,
+        history: false,
     }
 }
 
+fn set_socket_read_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
+    let stream = socket.get_mut();
+    stream.set_read_timeout(timeout).map_err(io_error)
+}
+
 fn set_socket_write_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|error| ClientError::Transport(error.to_string())),
-        _ => Err(ClientError::InvalidInput(
-            "client mode currently requires a ws:// endpoint".to_string(),
-        )),
-    }
+    let stream = &socket.get_mut().stream;
+    stream.set_write_timeout(timeout).map_err(io_error)
 }
 
 fn set_socket_io_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
@@ -947,6 +1520,19 @@ fn remaining_until(deadline: Instant) -> Result<Duration, ClientError> {
     } else {
         Ok(remaining)
     }
+}
+
+fn io_error(error: io::Error) -> ClientError {
+    ClientError::Transport(error.to_string())
+}
+
+fn require_token(token: &str) -> Result<(), ClientError> {
+    if token.trim().is_empty() {
+        return Err(ClientError::InvalidInput(
+            "control token must not be empty".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn client_ws_config() -> WebSocketConfig {
@@ -1022,7 +1608,7 @@ fn connect_websocket(url: &str, timeout: Duration) -> Result<Socket, ClientError
     let addresses = if let Ok(ip) = host.parse() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        resolve_socket_addrs_with_deadline(deadline, move || {
+        run_with_deadline(deadline, "DNS resolution", move || {
             (host.as_str(), port)
                 .to_socket_addrs()
                 .map(|addresses| addresses.collect())
@@ -1047,18 +1633,47 @@ fn connect_websocket(url: &str, timeout: Duration) -> Result<Socket, ClientError
                 .unwrap_or_else(|| "websocket endpoint resolved to no addresses".to_string()),
         )
     })?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| ClientError::Transport(error.to_string()))?;
-    let remaining = remaining_until(deadline)?;
-    stream
-        .set_read_timeout(Some(remaining))
-        .map_err(|error| ClientError::Transport(error.to_string()))?;
-    stream
-        .set_write_timeout(Some(remaining))
-        .map_err(|error| ClientError::Transport(error.to_string()))?;
+    stream.set_nodelay(true).map_err(io_error)?;
+    websocket_handshake(request, Stream::Tcp(stream), deadline)
+}
 
-    let stream = MaybeTlsStream::Plain(stream);
+#[cfg(unix)]
+fn open_unix_by(path: &Path, deadline: Instant) -> Result<UnixStream, ClientError> {
+    if !path.is_absolute() {
+        return Err(ClientError::InvalidInput(
+            "Unix socket path must be absolute".to_string(),
+        ));
+    }
+    let path = path.to_path_buf();
+    run_with_deadline(deadline, "Unix socket connect", move || {
+        UnixStream::connect(path)
+    })
+}
+
+#[cfg(unix)]
+fn unix_websocket(
+    stream: UnixStream,
+    url_path: &str,
+    deadline: Instant,
+) -> Result<Socket, ClientError> {
+    let request = websocket_request(&format!("{UNIX_SOCKET_ORIGIN}{url_path}"))?;
+    websocket_handshake(request, Stream::Unix(stream), deadline)
+}
+
+fn websocket_handshake(
+    request: tungstenite::http::Request<()>,
+    stream: Stream,
+    deadline: Instant,
+) -> Result<Socket, ClientError> {
+    let remaining = remaining_until(deadline)?;
+    stream.set_read_timeout(remaining).map_err(io_error)?;
+    stream.set_write_timeout(remaining).map_err(io_error)?;
+    let stream = PacedStream {
+        stream,
+        read_timeout: remaining,
+        waits_for_bytes: true,
+        has_read_all: false,
+    };
     let (socket, _) =
         tungstenite::client::client_with_config(request, stream, Some(client_ws_config()))
             .map_err(handshake_error)?;
@@ -1097,37 +1712,32 @@ fn handshake_error<Role: tungstenite::handshake::HandshakeRole>(
     }
 }
 
-fn resolve_socket_addrs_with_deadline<F>(
+/// `ToSocketAddrs` and `UnixStream::connect` take no timeout, and the latter
+/// waits on Linux while the listen backlog is full (unix(7)).
+fn run_with_deadline<T: Send + 'static>(
     deadline: Instant,
-    resolver: F,
-) -> Result<Vec<SocketAddr>, ClientError>
-where
-    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-{
-    // `ToSocketAddrs` is synchronous and exposes no timeout. Isolate it from
-    // the caller so the same overall deadline covers DNS and every following
-    // TCP/WebSocket step. A resolver that ignores cancellation may finish in
-    // the detached thread later, but it can no longer stall the client worker.
+    operation: &str,
+    call: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, ClientError> {
     remaining_until(deadline)?;
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
-        .name("noa-ipc-dns".to_string())
+        .name("noa-ipc-connect".to_string())
         .spawn(move || {
-            let _ = result_tx.send(resolver());
+            let _ = result_tx.send(call());
         })
         .map_err(|error| {
-            ClientError::Transport(format!("failed to start DNS resolver: {error}"))
+            ClientError::Transport(format!("failed to start websocket {operation}: {error}"))
         })?;
 
     let remaining = remaining_until(deadline)?;
     match result_rx.recv_timeout(remaining) {
-        Ok(Ok(addresses)) => Ok(addresses),
-        Ok(Err(error)) => Err(ClientError::Transport(error.to_string())),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ClientError::Transport(
-            "websocket DNS resolution deadline exceeded".to_string(),
-        )),
+        Ok(result) => result.map_err(io_error),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ClientError::Transport(format!(
+            "websocket {operation} deadline exceeded"
+        ))),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ClientError::Transport(
-            "websocket DNS resolver stopped unexpectedly".to_string(),
+            format!("websocket {operation} stopped unexpectedly"),
         )),
     }
 }
@@ -1161,22 +1771,15 @@ fn response_step<T: DeserializeOwned>(text: &str, id: u64) -> ResponseStep<T> {
     if response.id.as_u64() != Some(id) {
         return ResponseStep::Skip;
     }
-    if response.jsonrpc.as_deref() != Some("2.0") {
-        return protocol_error("control response has an invalid jsonrpc version");
-    }
-    if let Some(error) = response.error {
-        return ResponseStep::Done(Err(ClientError::Rpc {
-            code: error.code,
-            message: error.message,
-        }));
-    }
-    let Some(result) = response.result else {
-        return protocol_error("control response has no result");
-    };
-    match serde_json::from_value(result) {
-        Ok(result) => ResponseStep::Done(Ok(result)),
-        Err(_) => protocol_error("control result has an invalid shape"),
-    }
+    ResponseStep::Done(response.outcome())
+}
+
+fn is_answer(message: Value) -> bool {
+    message.get("method").is_none()
+        && RpcResponse::from_value(message).is_ok_and(|response| {
+            response.id.is_u64()
+                && !matches!(response.outcome::<Value>(), Err(ClientError::Protocol(_)))
+        })
 }
 
 /// A JSON-RPC notification (a `method` and no `id`), or the value back for
@@ -1185,13 +1788,13 @@ fn parse_notification(mut value: Value) -> Result<Notification, Value> {
     if value.get("id").is_some_and(|id| !id.is_null()) {
         return Err(value);
     }
-    let Some(state_changed) = value
-        .get("method")
-        .and_then(Value::as_str)
-        .map(|method| method == "noa.stateChanged")
-    else {
+    let Some(method) = value.get("method").and_then(Value::as_str) else {
         return Err(value);
     };
+    if method == "noa.layout" {
+        return Ok(layout_notification(value["params"].take()));
+    }
+    let state_changed = method == "noa.stateChanged";
     let params = value.get_mut("params");
     let dropped = params
         .as_ref()
@@ -1227,6 +1830,21 @@ fn parse_notification(mut value: Value) -> Result<Notification, Value> {
     }
     let method = value["method"].as_str().unwrap_or_default().to_string();
     Ok(Notification::Other { method, dropped })
+}
+
+fn layout_notification(params: Value) -> Notification {
+    match serde_json::from_value::<LayoutParams>(params) {
+        Ok(params) => Notification::Layout {
+            windows: params.windows,
+            removed_window_group_ids: params
+                .removed_window_group_ids
+                .into_iter()
+                .map(|WireId(id)| id)
+                .collect(),
+            dropped: params.dropped,
+        },
+        Err(_) => Notification::lost_layouts(),
+    }
 }
 
 /// A present `removedPaneIds` value as pane ids; `None` when it is not a list
@@ -1267,6 +1885,20 @@ impl RpcResponse {
             error: serde_json::from_value(field("error"))?,
         })
     }
+
+    fn outcome<T: DeserializeOwned>(self) -> Result<T, ClientError> {
+        let invalid = |message: &str| Err(ClientError::Protocol(message.to_string()));
+        if self.jsonrpc.as_deref() != Some("2.0") {
+            return invalid("control response has an invalid jsonrpc version");
+        }
+        if let Some(error) = self.error {
+            return Err(error.into());
+        }
+        let Some(result) = self.result else {
+            return invalid("control response has no result");
+        };
+        serde_json::from_value(result).or_else(|_| invalid("control result has an invalid shape"))
+    }
 }
 
 /// Options of [`Client::send_text_with`].
@@ -1287,6 +1919,49 @@ pub struct SendTextOptions {
 struct RpcError {
     code: i64,
     message: String,
+    #[serde(default)]
+    data: Value,
+}
+
+#[derive(serde::Deserialize)]
+struct ProgramsRunningData {
+    panes: Vec<ClosingPane>,
+}
+
+impl From<RpcError> for ClientError {
+    fn from(error: RpcError) -> Self {
+        if error.code == ErrorCode::StaleRevision.code()
+            && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
+        {
+            return Self::StaleRevision { current };
+        }
+        if error.code == ErrorCode::LastPane.code() {
+            return Self::LastPane;
+        }
+        if error.code == ErrorCode::ProgramsRunning.code()
+            && let Ok(ProgramsRunningData { panes }) = ProgramsRunningData::deserialize(&error.data)
+        {
+            return Self::ProgramsRunning { panes };
+        }
+        if error.code == ErrorCode::AttachConflict.code() {
+            if let Ok(LeaseLostData { taken_over: true }) = LeaseLostData::deserialize(&error.data)
+            {
+                return Self::AttachTakenOver;
+            }
+            if let Ok(AttachConflictData { takeover, holder }) =
+                AttachConflictData::deserialize(&error.data)
+            {
+                return Self::AttachHeld {
+                    holder,
+                    can_take_over: takeover,
+                };
+            }
+        }
+        Self::Rpc {
+            code: error.code,
+            message: error.message,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1310,8 +1985,21 @@ pub enum ClientError {
     Protocol(String),
     #[error("rpc error {code}: {message}")]
     Rpc { code: i64, message: String },
+    #[error("stale revision; the window is at revision {current}")]
+    StaleRevision { current: u64 },
+    #[error("last pane: nothing else would stay open at the host")]
+    LastPane,
+    #[error("the close needs a confirmation of every pane that ends with it")]
+    ProgramsRunning { panes: Vec<ClosingPane> },
     #[error("{ATTACH_HANDSHAKE_CLOSE_REASON}")]
     AttachHandshakeFailure,
+    #[error("{ATTACH_TAKEN_OVER_CLOSE_REASON}")]
+    AttachTakenOver,
+    #[error("the pane is held by {}", .holder.as_deref().unwrap_or("another client"))]
+    AttachHeld {
+        holder: Option<String>,
+        can_take_over: bool,
+    },
     /// The server is at its connection limit and closed this connection
     /// with 1013 (Try Again Later); retrying later can succeed.
     #[error("the server has too many connections open (websocket closed: {0})")]
@@ -1339,6 +2027,9 @@ impl ClientError {
         match frame {
             Some(frame) if frame.reason.starts_with("-32008") => {
                 ClientError::AttachHandshakeFailure
+            }
+            Some(frame) if frame.reason == ATTACH_TAKEN_OVER_CLOSE_REASON => {
+                ClientError::AttachTakenOver
             }
             Some(frame) if frame.code == CloseCode::Again => {
                 ClientError::TooManyConnections(format!("{} {}", frame.code, frame.reason))
@@ -1808,6 +2499,118 @@ mod tests {
     }
 
     #[test]
+    fn events_and_fields_of_a_newer_server_do_not_end_the_connection() {
+        let layout = |windows: Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "method": "noa.layout",
+                "params": { "windows": windows, "later": 1 },
+            })
+        };
+        let window = |state: &str| {
+            serde_json::json!([{
+                "windowGroupId": "1", "revision": 2, "later": {}, "tabs": [{
+                    "windowId": "3", "title": "t", "autoApprove": false, "later": [],
+                    "root": { "paneId": "5", "cols": 80, "rows": 24, "later": null },
+                    "floats": [{
+                        "paneId": "6", "cols": 20, "rows": 3, "state": state,
+                        "x": 0, "y": 0, "w": 1, "h": 1
+                    }],
+                }],
+            }])
+        };
+        let frames = [
+            serde_json::json!({ "jsonrpc": "2.0", "method": "noa.later", "params": [1] }),
+            layout(window("normal")),
+            layout(window("docked")),
+            serde_json::json!({ "jsonrpc": "2.0", "method": "noa.layout" }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "result": { "windows": window("normal"), "later": 1 }
+            }),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            socket.read().unwrap();
+            let hello = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": {
+                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "grantedScopes": [], "serverVersion": "t",
+                },
+            });
+            socket.send(Message::Text(hello.to_string())).unwrap();
+            socket.read().unwrap();
+            for frame in frames {
+                socket.send(Message::Text(frame.to_string())).unwrap();
+            }
+        });
+        let patience = Duration::from_secs(60);
+        let mut client =
+            Client::connect_with_timeouts(&url, "token", ScopeSet::empty(), patience, patience)
+                .unwrap();
+
+        let listed = client.list_windows().unwrap();
+
+        let mut next = || client.next_notification(patience).unwrap();
+        assert!(
+            matches!(next(), Some(Notification::Other { method, .. }) if method == "noa.later")
+        );
+        assert!(matches!(
+            next(),
+            Some(Notification::Layout { windows, dropped: false, .. }) if windows == listed
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                next(),
+                Some(Notification::Layout { windows, dropped: true, .. }) if windows.is_empty()
+            ));
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_full_buffer_reports_a_loss_on_the_kind_that_was_lost() {
+        let layout = || layout_notification(serde_json::json!({ "windows": [] }));
+        let other = || Notification::Other {
+            method: "noa.output".to_string(),
+            dropped: false,
+        };
+        let buffered = |oldest: [Notification; 2]| {
+            let (mut client, server) = client_with_replies(Vec::new());
+            for notification in oldest {
+                client.push_notification(notification);
+            }
+            while client.notifications.len() < MAX_BUFFERED_NOTIFICATIONS {
+                client.push_notification(other());
+            }
+            client.push_notification(other());
+            server.join().unwrap();
+            client
+        };
+
+        let mut client = buffered([layout(), other()]);
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Layout { dropped: true, .. })
+        ));
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Other { dropped: false, .. })
+        ));
+
+        let mut client = buffered([other(), layout()]);
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Layout { dropped: false, .. })
+        ));
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Other { dropped: true, .. })
+        ));
+    }
+
+    #[test]
     fn a_reply_reads_as_through_the_derived_envelope() {
         let mut corpus = response_corpus();
         // Envelopes serde's derive also reads by position, and odd fields.
@@ -2247,12 +3050,98 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_raw_channel_is_at_rest_only_once_every_message_of_one_write_was_taken() {
+        use std::io::Write as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reservation = AttachResult {
+            attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
+            attach_token: "one-time-token".to_string(),
+            acknowledge: false,
+            history: false,
+        };
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.read().unwrap();
+            let seed_and_output = [
+                &[0x82, 4][..],
+                b"seed",
+                &[0x82, 0],
+                &[0x82, 3],
+                b"one",
+                &[0x8a, 0],
+                &[0x82, 3],
+                b"two",
+                &[0x82, 5],
+                b"th",
+            ];
+            let mut stream = socket.get_ref();
+            stream.write_all(&seed_and_output.concat()).unwrap();
+            socket
+        });
+
+        let mut raw = AttachClient::connect(1, &reservation).unwrap();
+        let socket = server.join().unwrap();
+        assert_eq!(raw.seed(), b"seed");
+        let mut taken = Vec::new();
+        while raw.socket_at_rest().is_none() {
+            taken.extend(raw.received_raw().unwrap());
+        }
+        assert_eq!(taken, [b"one", b"two"]);
+        assert!(raw.take_pong());
+
+        socket.get_ref().write_all(b"ree").unwrap();
+        let (_waker, wakes) = crate::wake_pair().unwrap();
+        assert!(wakes.sleep(raw.socket_at_rest(), None));
+        assert_eq!(raw.received_raw().unwrap().unwrap(), b"three");
+        assert_eq!(raw.socket_at_rest(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_raw_channel_read_after_an_idle_poll_is_not_at_rest_while_a_message_is_left() {
+        use std::io::Write as _;
+
+        let (mut far, near) = UnixStream::pair().unwrap();
+        let stream = PacedStream {
+            stream: Stream::Unix(near),
+            read_timeout: Duration::from_millis(1),
+            waits_for_bytes: true,
+            has_read_all: false,
+        };
+        let role = tungstenite::protocol::Role::Client;
+        let mut raw = AttachClient {
+            pane: 1,
+            socket: tungstenite::WebSocket::from_raw_socket(stream, role, None),
+            seed: Vec::new(),
+            seed_history: None,
+            pong_received: false,
+            acknowledges: false,
+            applied_bytes: 0,
+            acknowledged_bytes: 0,
+            arriving_repaint: None,
+        };
+        raw.set_poll_timeout(Duration::from_millis(1)).unwrap();
+        assert_eq!(raw.poll_raw().unwrap(), None);
+        assert!(raw.socket_at_rest().is_some());
+
+        far.write_all(&[0x82, 1, b'A', 0x82, 1, b'B']).unwrap();
+        assert_eq!(raw.read_raw().unwrap(), b"A");
+        assert_eq!(raw.socket_at_rest(), None);
+        assert_eq!(raw.received_raw().unwrap().unwrap(), b"B");
+    }
+
     #[test]
     fn attach_seed_has_a_bounded_response_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let reservation = AttachResult {
             attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
             attach_token: "one-time-token".to_string(),
+            acknowledge: false,
+            history: false,
         };
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -2276,6 +3165,53 @@ mod tests {
         server.join().unwrap();
     }
 
+    fn answer_to_an_announced_repaint(announced: &Value) -> Result<(), ClientError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reservation = AttachResult {
+            attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
+            attach_token: "token".to_string(),
+            acknowledge: true,
+            history: false,
+        };
+        let announced = Message::Text(announced.to_string());
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.read().unwrap();
+            socket.send(Message::Binary(Vec::new())).unwrap();
+            socket.send(announced).unwrap();
+            socket.send(Message::Binary(vec![b' '; 4])).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let mut client = AttachClient::connect(1, &reservation).unwrap();
+        let answer = loop {
+            match client.poll_output() {
+                Ok(None | Some(AttachOutput::RepaintAnnounced)) => {}
+                Ok(Some(_)) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        drop(client);
+        server.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_repaint_of_a_size_that_no_pane_may_have_is_refused() {
+        let repaint =
+            |cols: u16, rows: u16| serde_json::json!({ "repaint": 4, "cols": cols, "rows": rows });
+        for (cols, rows) in [(1, 1), (4096, 256), (256, 4096)] {
+            answer_to_an_announced_repaint(&repaint(cols, rows)).unwrap();
+        }
+        for (cols, rows) in [(0, 24), (80, 0), (4097, 1), (1, 4097), (4096, 257)] {
+            let answer = answer_to_an_announced_repaint(&repaint(cols, rows));
+            assert!(
+                matches!(answer, Err(ClientError::Protocol(_))),
+                "{cols} x {rows}: {answer:?}"
+            );
+        }
+    }
+
     #[test]
     fn attach_url_is_fixed_to_the_control_origin_and_path() {
         let origin = websocket_origin("ws://127.0.0.1:61771/").unwrap();
@@ -2285,11 +3221,151 @@ mod tests {
         assert!(validate_attach_url("ws://127.0.0.1:61771/attach?x=1", &origin).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_stream_whose_peer_has_closed_still_yields_what_it_sent() {
+        use std::io::{Read, Write};
+        let (near, mut far) = UnixStream::pair().unwrap();
+        far.write_all(b"last words").unwrap();
+        drop(far);
+
+        let mut stream = Stream::Unix(near);
+        stream.set_read_timeout(Duration::from_secs(1)).unwrap();
+        stream.set_write_timeout(Duration::from_secs(1)).unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"last words");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_end_that_comes_as_a_read_begins_is_read_at_either_end_of_a_unix_socket() {
+        use std::io::{Read as _, Write as _};
+        use std::net::Shutdown;
+
+        let patience = Duration::from_secs(30);
+        let (ended, end) = std::sync::mpsc::channel();
+        for round in 0..40_000 {
+            let (near, far) = UnixStream::pair().unwrap();
+            let own = near.try_clone().unwrap();
+            let mut stream = PacedStream {
+                stream: Stream::Unix(near),
+                read_timeout: patience,
+                waits_for_bytes: true,
+                has_read_all: false,
+            };
+            let ended = ended.clone();
+            thread::spawn(move || {
+                let _ = stream.write_all(b"request");
+                stream.set_read_timeout(patience).unwrap();
+                ended.send(stream.read(&mut [0]).ok()).unwrap();
+            });
+            if round % 2 == 0 {
+                far.shutdown(Shutdown::Write).unwrap();
+            } else {
+                own.shutdown(Shutdown::Both).unwrap();
+            }
+            assert_eq!(end.recv_timeout(2 * patience), Ok(Some(0)), "round {round}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn client_that_was_sent(messages: Vec<Value>) -> (Client, tungstenite::WebSocket<UnixStream>) {
+        let (near, far) = UnixStream::pair().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut far = tungstenite::accept(far).unwrap();
+            let hello = far.read().unwrap().into_text().unwrap();
+            let id = serde_json::from_str::<Value>(&hello).unwrap()["id"].clone();
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "serverVersion": "0",
+                    "grantedScopes": [],
+                },
+            });
+            far.write(Message::Text(answer.to_string())).unwrap();
+            for message in messages {
+                far.write(Message::Text(message.to_string())).unwrap();
+            }
+            far.flush().unwrap();
+            written_tx.send(()).unwrap();
+            far
+        });
+        let (path, patience) = (Path::new("/noa.sock"), Duration::from_secs(30));
+        let client =
+            Client::connect_unix_over(near, path, "token", ScopeSet::empty(), patience).unwrap();
+        written_rx.recv().unwrap();
+        (client, server.join().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_that_is_no_notification_and_no_answer_is_reported_once() {
+        let late_answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        let nameless = serde_json::json!({ "jsonrpc": "2.0", "method": 7 });
+        let last = serde_json::json!({ "jsonrpc": "2.0", "method": "noa.last" });
+        let (mut client, _server) = client_that_was_sent(vec![late_answer, nameless, last]);
+        assert!(matches!(
+            client.received_notification(),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            client.received_notification(),
+            Ok(Some(Notification::Other { method, .. })) if method == "noa.last"
+        ));
+        assert!(matches!(client.received_notification(), Ok(None)));
+    }
+
+    #[test]
+    fn only_a_result_or_an_error_under_a_number_is_an_answer() {
+        let error = serde_json::json!({ "code": -32021, "message": "", "data": { "revision": 8 } });
+        for answer in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": error }),
+        ] {
+            assert!(is_answer(answer.clone()), "{answer}");
+        }
+        for other in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1 }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": null }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": "no" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": "1", "result": {} }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "noa.layout", "result": {} }),
+        ] {
+            assert!(!is_answer(other.clone()), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notifications_that_arrived_together_are_received_without_a_wait_between_them() {
+        let notifications = ["noa.first", "noa.second"]
+            .map(|method| serde_json::json!({ "jsonrpc": "2.0", "method": method }));
+        let (mut client, server) = client_that_was_sent(notifications.into());
+        let mut received = || {
+            client
+                .received_notification()
+                .unwrap()
+                .map(|notification| match notification {
+                    Notification::Other { method, .. } => method,
+                    other => panic!("{other:?}"),
+                })
+        };
+        assert_eq!(received().as_deref(), Some("noa.first"));
+        assert_eq!(received().as_deref(), Some("noa.second"));
+        assert_eq!(received(), None);
+        drop(server);
+        assert!(client.received_notification().is_err());
+    }
+
     #[test]
     fn dns_resolution_is_bounded_by_the_connect_deadline() {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(25);
-        let result = resolve_socket_addrs_with_deadline(deadline, || {
+        let result = run_with_deadline(deadline, "DNS resolution", || {
             thread::sleep(Duration::from_millis(500));
             Ok(Vec::<SocketAddr>::new())
         });

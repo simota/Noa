@@ -59,6 +59,8 @@ const DEFAULT_MAX_DECODED_BODY: u64 = 256 << 20;
 const CELL_ENCODED_BYTES: usize = 12;
 /// Encoded per-row overhead: `wrapped` + cell count.
 const ROW_ENCODED_BYTES: usize = 5;
+const STYLE_ENCODED_BYTES: usize = 18;
+const COUNT_ENCODED_BYTES: usize = 4;
 
 /// Ceiling on a single persisted hyperlink target.
 ///
@@ -164,6 +166,7 @@ struct BodyWriter {
     grapheme_lookup: std::collections::HashMap<String, u32>,
     links: Vec<Hyperlink>,
     link_lookup: std::collections::HashMap<HyperlinkId, u32>,
+    table_bytes: usize,
 }
 
 fn push_u16(out: &mut Vec<u8>, value: u16) {
@@ -183,6 +186,10 @@ fn push_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
+fn encoded_str_size(value: &str) -> usize {
+    COUNT_ENCODED_BYTES + value.len()
+}
+
 impl BodyWriter {
     fn new() -> Self {
         Self {
@@ -193,6 +200,7 @@ impl BodyWriter {
             grapheme_lookup: std::collections::HashMap::new(),
             links: Vec::new(),
             link_lookup: std::collections::HashMap::new(),
+            table_bytes: 3 * COUNT_ENCODED_BYTES,
         }
     }
 
@@ -211,6 +219,9 @@ impl BodyWriter {
             return 0;
         }
         self.links.push(link.clone());
+        self.table_bytes += encoded_str_size(&link.uri)
+            + COUNT_ENCODED_BYTES
+            + link.id.as_deref().map_or(0, encoded_str_size);
         let index = self.links.len() as u32;
         self.link_lookup.insert(id, index);
         index
@@ -221,6 +232,7 @@ impl BodyWriter {
             return index;
         }
         self.graphemes.push(tail.to_owned());
+        self.table_bytes += encoded_str_size(tail);
         let index = self.graphemes.len() as u32;
         self.grapheme_lookup.insert(tail.to_owned(), index);
         index
@@ -242,6 +254,7 @@ impl BodyWriter {
             return index;
         }
         self.styles.push(style);
+        self.table_bytes += STYLE_ENCODED_BYTES;
         let index = (self.styles.len() - 1) as u32;
         self.style_lookup.insert(style, index);
         index
@@ -313,6 +326,11 @@ fn trimmed_cells(row: &Row) -> &[Cell] {
         .rposition(|cell| *cell != blank)
         .map_or(0, |index| index + 1);
     &row.cells[..end]
+}
+
+pub(crate) fn free_trailing_blanks(row: &mut Row) {
+    row.cells.truncate(trimmed_cells(row).len());
+    row.cells.shrink_to_fit();
 }
 
 /// Text a persisted record shows where an image used to be.
@@ -445,6 +463,103 @@ pub fn encode_tail(
             return None;
         }
     }
+}
+
+pub const MAX_HISTORY_PAGE_ROWS: usize = 2048;
+
+pub const MAX_HISTORY_PAGE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_LONE_ROW_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum HistoryPage {
+    Rows(HistoryRows),
+    NothingOlder,
+    OtherSpace,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryRows {
+    pub(crate) end: usize,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) cols: u16,
+    pub(crate) hyperlinks: Vec<Hyperlink>,
+    pub(crate) max_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedHistoryRows {
+    pub first: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl HistoryRows {
+    pub fn encode(&self) -> Option<EncodedHistoryRows> {
+        let rows = &self.rows[self.rows_over_the_budget()..];
+        let bytes = match rows {
+            [lone] => encode_lone_row(lone, self.cols, &self.hyperlinks)?,
+            rows => {
+                let body = encode_body(rows, &self.hyperlinks);
+                frame(&body, self.cols, 0, rows.len() as u32)?
+            }
+        };
+        Some(EncodedHistoryRows {
+            first: self.end - rows.len(),
+            bytes,
+        })
+    }
+
+    fn rows_over_the_budget(&self) -> usize {
+        let mut writer = BodyWriter::new();
+        let mut row_bytes = 0;
+        let mut start = self.rows.len();
+        for (index, row) in self.rows.iter().enumerate().rev() {
+            row_bytes += encoded_row_size(row);
+            for cell in trimmed_cells(row) {
+                writer.intern_style(cell, &self.hyperlinks);
+                if !cell.combining().is_empty() {
+                    writer.intern_grapheme(cell.combining());
+                }
+            }
+            if start < self.rows.len() && row_bytes + writer.table_bytes > self.max_bytes {
+                break;
+            }
+            start = index;
+        }
+        start
+    }
+}
+
+fn encode_lone_row(row: &Row, cols: u16, registry: &[Hyperlink]) -> Option<Vec<u8>> {
+    let without_links = |cell: &Cell| Cell {
+        hyperlink: None,
+        ..*cell
+    };
+    let layout = CellAttrs::WIDE | CellAttrs::WIDE_SPACER | CellAttrs::WIDE_PAD;
+    let text_only = |cell: &Cell| Cell {
+        ch: cell.ch,
+        grapheme: cell.grapheme,
+        attrs: cell.attrs & layout,
+        ..Cell::default()
+    };
+    let text_without_marks = |cell: &Cell| Cell {
+        grapheme: None,
+        ..text_only(cell)
+    };
+    let simpler_and_simpler: [&dyn Fn(&Cell) -> Cell; 4] = [
+        &|cell| *cell,
+        &without_links,
+        &text_only,
+        &text_without_marks,
+    ];
+    simpler_and_simpler.into_iter().find_map(|simplify| {
+        let cells = row.cells.iter().map(simplify).collect();
+        let body = encode_body(&[Row::from_cells(cells, row.wrapped, false)], registry);
+        (body.len() <= MAX_HISTORY_PAGE_BODY_BYTES)
+            .then(|| frame(&body, cols, 0, 1))
+            .flatten()
+            .filter(|bytes| bytes.len() <= MAX_LONE_ROW_BYTES)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -753,6 +868,43 @@ mod tests {
         let decoded = decode(&bytes).expect("decodes");
         assert_eq!(decoded.rows[0].cells[0].ch, 'e');
         assert_eq!(decoded.rows[0].cells[0].combining(), "\u{301}");
+    }
+
+    #[test]
+    fn an_encoded_history_page_holds_every_row_that_fits_with_its_tables() {
+        let hyperlinks: Vec<Hyperlink> = (0..40)
+            .map(|link| Hyperlink {
+                uri: format!("https://example.com/{}", "x".repeat(link * 7)),
+                id: (link % 3 == 0).then(|| format!("id-{link}")),
+            })
+            .collect();
+        let rows: Vec<Row> = (0..40)
+            .map(|link| {
+                let mut row = row_of("e link", 20);
+                row.cells[0].set_combining(if link % 2 == 0 { "\u{301}" } else { "\u{302}" });
+                row.cells[1].fg = Color::Palette(link as u8);
+                row.cells[2].hyperlink = HyperlinkId::new(link);
+                row
+            })
+            .collect();
+        for max_bytes in [0, 1, 200, 1000, 2000, 4000, 1 << 20] {
+            let page = HistoryRows {
+                end: 7 + rows.len(),
+                rows: rows.clone(),
+                cols: 20,
+                hyperlinks: hyperlinks.clone(),
+                max_bytes,
+            };
+            let encoded = page.encode().expect("encodes");
+            let start = encoded.first - 7;
+            let body_len = |start: usize| encode_body(&rows[start..], &hyperlinks).len();
+            assert!(body_len(start) <= max_bytes || start == rows.len() - 1);
+            assert!(start == 0 || body_len(start - 1) > max_bytes);
+            assert_eq!(
+                decode(&encoded.bytes).expect("decodes").rows.len(),
+                rows.len() - start
+            );
+        }
     }
 
     #[test]

@@ -222,6 +222,295 @@ fn resize_reflow_clears_selection_and_search_coordinates() {
     assert!(t.active().search.query().is_empty());
 }
 
+fn select(t: &mut Terminal, anchor: (u16, usize), focus: (u16, usize)) -> Option<String> {
+    let point = |(x, y)| crate::SelectionPoint::new(x, y);
+    t.set_selection(point(anchor), point(focus));
+    t.selected_text()
+}
+
+fn top_line(t: &Terminal) -> String {
+    let row = t.active().visible_row(0).unwrap();
+    let text: String = row.cells.iter().map(|cell| cell.ch).collect();
+    text.trim_end().to_owned()
+}
+
+#[test]
+fn a_kept_view_selects_the_same_text_at_every_width() {
+    let text = "one two three four\r\n\r\n日本語の行 end\r\nlast".as_bytes();
+    for (anchor, focus) in [
+        ((0, 0), (2, 0)),
+        ((4, 0), (17, 0)),
+        ((8, 0), (6, 2)),
+        ((6, 2), (8, 0)),
+        ((0, 2), (13, 2)),
+        ((2, 2), (3, 3)),
+        ((0, 0), (23, 3)),
+    ] {
+        let mut t = run_size(24, 6, text);
+        t.set_keeps_view_on_resize(true);
+        let selected = select(&mut t, anchor, focus);
+        assert!(selected.is_some());
+        for (cols, rows) in [(12, 6), (5, 3), (7, 4), (3, 8), (24, 6), (40, 2)] {
+            t.resize(GridSize::new(cols, rows));
+            assert_eq!(t.selected_text(), selected, "{anchor:?} at {cols}x{rows}");
+        }
+        let kept = t.active().selection.unwrap();
+        let (first, _) = kept.normalized();
+        assert_eq!(kept.anchor == first, anchor.1 <= focus.1);
+    }
+}
+
+#[test]
+fn a_kept_selection_that_starts_behind_a_line_does_not_grow_into_it() {
+    let mut t = run_size(10, 4, b"abc\r\ndef");
+    t.set_keeps_view_on_resize(true);
+    assert_eq!(select(&mut t, (6, 0), (2, 1)).as_deref(), Some("\ndef"));
+    t.resize(GridSize::new(3, 4));
+    assert_eq!(t.selected_text().as_deref(), Some("def"));
+}
+
+#[test]
+fn a_kept_selection_ends_with_the_rows_it_was_on() {
+    let mut t = run_size(8, 2, b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    t.set_keeps_view_on_resize(true);
+    assert_eq!(select(&mut t, (0, 0), (0, 1)).as_deref(), Some("1\n2"));
+    t.primary.set_scrollback_limit_lines(1);
+    t.resize(GridSize::new(6, 2));
+    assert!(t.scrollback_len() < 4);
+    assert_eq!(t.selected_text(), None);
+}
+
+#[test]
+fn everything_stays_selected_when_the_blank_rows_below_the_text_go() {
+    let text = "x".repeat(60);
+    for sizes in [
+        [(45, 20, 18), (90, 20, 18)],
+        [(90, 8, 7), (45, 20, 7)],
+        [(45, 3, 1), (90, 20, 1)],
+        [(20, 2, 0), (90, 4, 0)],
+    ] {
+        let mut t = run_size(90, 20, text.as_bytes());
+        t.set_keeps_view_on_resize(true);
+        t.select_all();
+        assert_eq!(t.selected_text(), Some(text.clone() + &"\n".repeat(19)));
+        for (cols, rows, blank_rows_left) in sizes {
+            t.resize(GridSize::new(cols, rows));
+            let kept = text.clone() + &"\n".repeat(blank_rows_left);
+            assert_eq!(t.selected_text(), Some(kept), "{cols}x{rows}");
+        }
+    }
+}
+
+fn long_line(letters: std::ops::RangeInclusive<char>) -> String {
+    letters.flat_map(|ch| std::iter::repeat_n(ch, 90)).collect()
+}
+
+fn long_line_with_history(limit_lines: usize, letters: std::ops::RangeInclusive<char>) -> Terminal {
+    let mut t = Terminal::new(GridSize::new(90, 20));
+    t.primary.set_scrollback_limit_lines(limit_lines);
+    t.set_keeps_view_on_resize(true);
+    Stream::new().feed(long_line(letters).as_bytes(), &mut t);
+    t
+}
+
+#[test]
+fn a_kept_selection_outlives_the_start_of_its_line() {
+    for limit_lines in [5, 100] {
+        let mut t = long_line_with_history(limit_lines, 'A'..='T');
+        assert_eq!(select(&mut t, (0, 14), (2, 14)).as_deref(), Some("OOO"));
+        for (cols, rows) in [(45, 20), (60, 18), (90, 20)] {
+            t.resize(GridSize::new(cols, rows));
+            assert_eq!(t.selected_text().as_deref(), Some("OOO"), "{cols}x{rows}");
+        }
+    }
+}
+
+#[test]
+fn a_kept_selection_loses_only_the_text_that_is_gone() {
+    for (cols, rows) in [(45, 20), (90, 10)] {
+        let mut t = long_line_with_history(5, 'A'..='T');
+        t.select_all();
+        t.resize(GridSize::new(cols, rows));
+        let kept = t.scrollback_text().unwrap();
+        assert!(kept.len() < 1800 && kept.ends_with(&"T".repeat(90)));
+        assert_eq!(t.selected_text(), Some(kept), "{cols}x{rows}");
+    }
+}
+
+#[test]
+fn a_kept_selection_of_a_full_screen_program_stays_on_its_text() {
+    for size in [GridSize::new(8, 2), GridSize::new(6, 2)] {
+        let mut t = run_size(8, 4, b"\x1b[?1049h1\r\n2\r\n3\r\n4");
+        t.set_keeps_view_on_resize(true);
+        assert_eq!(select(&mut t, (0, 2), (0, 3)).as_deref(), Some("3\n4"));
+        t.resize(size);
+        assert_eq!(t.selected_text().as_deref(), Some("3\n4"));
+        assert_eq!(select(&mut t, (0, 0), (0, 0)).as_deref(), Some("3"));
+        t.resize(GridSize::new(size.cols, 1));
+        assert_eq!(t.selected_text(), None);
+    }
+}
+
+#[test]
+fn a_kept_view_outlives_the_start_of_its_line() {
+    let mut t = long_line_with_history(5, 'A'..='Y');
+    t.scroll_viewport_up(1);
+    assert_eq!(top_line(&t), "E".repeat(90));
+    t.resize(GridSize::new(45, 40));
+    assert!(t.scrollback_len() < 10);
+    assert_eq!(top_line(&t), "E".repeat(45));
+}
+
+#[test]
+fn a_kept_selection_never_moves_to_other_text_when_wide_characters_do_not_fit() {
+    for limit_lines in [0, 5, 100] {
+        for narrow in [1, 2] {
+            let mut t = Terminal::new(GridSize::new(30, 10));
+            t.set_scrollback_limit_lines(limit_lines);
+            t.set_keeps_view_on_resize(true);
+            Stream::new().feed("東京駅abcdefghijklmnopqrstu".as_bytes(), &mut t);
+            assert_eq!(select(&mut t, (16, 0), (18, 0)).as_deref(), Some("klm"));
+            for cols in [narrow, 30] {
+                t.resize(GridSize::new(cols, 10));
+                let selected = t.selected_text();
+                let may_be_dropped = narrow == 1;
+                assert!(
+                    selected.as_deref() == Some("klm") || may_be_dropped && selected.is_none(),
+                    "{selected:?} at {cols} columns after {narrow}, history {limit_lines}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_kept_view_stays_at_the_start_of_a_line_whose_wide_characters_do_not_fit() {
+    let mut t = run_size(8, 2, "東京駅abcdefghijklmnopqrstu\r\n1\r\n2".as_bytes());
+    t.set_keeps_view_on_resize(true);
+    t.scroll_viewport_up(2);
+    assert_eq!(top_line(&t), "klmnopqr");
+    t.resize(GridSize::new(1, 2));
+    assert_eq!(t.viewport_offset(), t.scrollback_len());
+}
+
+struct FixedRandom(u64);
+
+impl FixedRandom {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % end as u64) as usize
+    }
+
+    fn text_without_repeats(&mut self) -> String {
+        let narrow = 'ᐁ' as u32;
+        let wide = '一' as u32;
+        (0..self.below(60) as u32 + 1)
+            .map(|i| match self.below(12) {
+                0 => "\r\n".to_owned(),
+                1 => " ".to_owned(),
+                2..=5 => char::from_u32(wide + i).unwrap().to_string(),
+                _ => char::from_u32(narrow + i).unwrap().to_string(),
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_kept_selection_is_dropped_when_its_text_would_read_differently() {
+    for (cols, text, focus, selected, new_cols) in [
+        (
+            20,
+            "\x1b[?1049hhttps://example.com/東京",
+            (3, 1),
+            "https://example.com/東京",
+            30,
+        ),
+        (
+            20,
+            "https://example.com/東京\x1b[?7l",
+            (3, 1),
+            "https://example.com/東京",
+            30,
+        ),
+        (10, "東a\t", (9, 0), "東a", 4),
+        (5, "東京   \r\nAB", (1, 2), "東京 \nAB", 12),
+    ] {
+        let mut t = run_size(cols, 4, text.as_bytes());
+        t.set_keeps_view_on_resize(true);
+        assert_eq!(select(&mut t, (0, 0), focus).as_deref(), Some(selected));
+        t.resize(GridSize::new(new_cols, 4));
+        assert_eq!(t.selected_text(), None, "{text:?}");
+    }
+}
+
+fn assert_a_kept_selection_is_a_part_of_the_first(
+    cases: usize,
+    before_text: &str,
+    after_text: &str,
+) {
+    let mut random = FixedRandom(0x9E37_79B9_7F4A_7C15);
+    let mut kept = 0;
+    for case in 0..cases {
+        let text = before_text.to_owned() + &random.text_without_repeats() + after_text;
+        let (cols, rows) = (random.below(30) + 1, random.below(8) + 1);
+        let limit_lines = [0, 5, 100][random.below(3)];
+        let mut t = Terminal::new(GridSize::new(cols as u16, rows as u16));
+        t.set_scrollback_limit_lines(limit_lines);
+        t.set_keeps_view_on_resize(true);
+        Stream::new().feed(text.as_bytes(), &mut t);
+        let total_rows = t.scrollback_len() + rows;
+        let anchor = (random.below(cols) as u16, random.below(total_rows));
+        let focus = (random.below(cols) as u16, random.below(total_rows));
+        let selected = select(&mut t, anchor, focus).unwrap_or_default();
+        let mut sizes = vec![(cols, rows)];
+        for _ in 0..4 {
+            let (cols, rows) = (random.below(30) + 1, random.below(8) + 1);
+            sizes.push((cols, rows));
+            t.resize(GridSize::new(cols as u16, rows as u16));
+            let now = t.selected_text().unwrap_or_default();
+            assert!(
+                selected.contains(&now),
+                "case {case}: {now:?} is not in {selected:?}; {text:?} {anchor:?} {focus:?} {sizes:?} history {limit_lines}"
+            );
+            kept += usize::from(!now.trim().is_empty());
+        }
+    }
+    assert!(kept > 4000, "{kept}");
+}
+
+#[test]
+fn a_kept_selection_is_never_more_than_was_selected() {
+    assert_a_kept_selection_is_a_part_of_the_first(4000, "", "");
+}
+
+#[test]
+fn a_kept_selection_is_never_more_than_was_selected_without_a_reflow() {
+    assert_a_kept_selection_is_a_part_of_the_first(8000, "\x1b[?1049h", "");
+    assert_a_kept_selection_is_a_part_of_the_first(8000, "", "\x1b[?7l");
+}
+
+#[test]
+fn a_kept_view_starts_with_the_same_line_at_every_size() {
+    let text: String = (0..40)
+        .map(|line| format!("line {line} is wider than a narrow pane\r\n"))
+        .collect();
+    let mut t = run_size(40, 10, text.as_bytes());
+    t.set_keeps_view_on_resize(true);
+    t.scroll_viewport_up(12);
+    let top = top_line(&t);
+    for (cols, rows) in [(40, 4), (40, 14), (12, 14), (60, 6), (40, 10)] {
+        t.resize(GridSize::new(cols, rows));
+        assert!(top.starts_with(&top_line(&t)) || top_line(&t).starts_with(&top));
+        assert!(top_line(&t).starts_with(&top[..7]), "{cols}x{rows}");
+    }
+    assert_eq!(top_line(&t), top);
+    t.scroll_viewport_to_bottom();
+    t.resize(GridSize::new(12, 4));
+    assert_eq!(t.viewport_offset(), 0);
+}
+
 #[test]
 fn resize_shrink_rows_keeps_cursor_in_bounds() {
     let mut t = Terminal::new(GridSize::new(80, 24));

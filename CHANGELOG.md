@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Remote control: Noa on one Mac shows and operates the windows of Noa on your other
+  Macs, side by side with its own. Programs keep running on the other machine; tabs,
+  splits, floats, copy and paste, pictures, dropped files, links, notices and Web Preview
+  work from here. The connection runs through a small Linux server of yours (`noa-hub`)
+  and is encrypted from Mac to Mac by OpenSSH, so the server cannot read it. Nothing is
+  open until you set `remote-hub`, `remote-name` and, on a Mac that others may operate,
+  `remote-host`, and approve each device by its fingerprint in **Remote Devices…** or
+  with `Noa +remote`. Setup: `docs/CONFIGURATION.md`, "Remote control through an SSH hub".
+- Programs can ask for the color scheme (`CSI ? 996 n`) and get dark or light by the
+  background.
+
 ## [0.9.57] - 2026-12-31
 
 Copy mode moves and selects by word, row, page and whole line, and sandboxed workers

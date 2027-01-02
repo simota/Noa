@@ -427,6 +427,8 @@ pub enum ClientMessage {
         id: u64,
         protocol_version: u32,
         request: Request,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        comes_back_after_a_cut: bool,
     },
     FrameTaken {
         seq: u64,
@@ -675,6 +677,7 @@ mod tests {
                 mark: MarkRequest::Element(Target::Point { x: 1.5, y: 2.5 }),
                 comment: "余白を広げる".into(),
             },
+            comes_back_after_a_cut: false,
         };
         assert_eq!(round_trip(&message, b"").0, message);
         assert_eq!(
@@ -754,6 +757,7 @@ mod tests {
                 id: 9,
                 protocol_version: PROTOCOL_VERSION,
                 request: aimed,
+                comes_back_after_a_cut: false,
             };
             assert_eq!(round_trip(&message, b"").0, message);
         }

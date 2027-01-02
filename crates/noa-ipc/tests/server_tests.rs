@@ -166,7 +166,13 @@ impl IpcBackend for MockBackend {
         Ok(())
     }
 
-    fn resize_pane(&self, pane: PaneRef, cols: u16, rows: u16) -> Result<(), IpcError> {
+    fn resize_pane(
+        &self,
+        pane: PaneRef,
+        _generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), IpcError> {
         self.resized.lock().unwrap().push((pane, cols, rows));
         Ok(())
     }
@@ -185,6 +191,7 @@ fn start_test_server(
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -206,6 +213,7 @@ fn start_test_server_with_broadcaster(
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         broadcaster,
@@ -227,6 +235,7 @@ fn start_test_server_with_hello_deadline(
             allowed_scopes: scopes,
             hello_deadline,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -248,6 +257,7 @@ fn start_test_server_with_handshake_timeout(
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1074,6 +1084,7 @@ fn server_start_refuses_empty_token() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1095,6 +1106,7 @@ fn server_start_refuses_whitespace_only_token() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1115,6 +1127,7 @@ fn bind_addr_explicit_loopback_still_works() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1144,6 +1157,7 @@ fn bind_addr_inaddr_any_is_reachable_via_loopback() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1223,7 +1237,7 @@ fn r2_slot_freed_by_a_reaped_connection_is_available_to_a_new_client() {
 
     // A fresh connection can still complete a full hello -> request
     // round-trip, proving the server isn't wedged (and, if this were run at
-    // MAX_CONNECTIONS, that the reaped slot was released).
+    // max_connections, that the reaped slot was released).
     let mut fresh = connect_plain(handle.port());
     let resp = hello(&mut fresh, 1, PROTOCOL_VERSION, Some("tok"), &["read"]);
     assert_eq!(resp["result"]["grantedScopes"], json!(["read"]));
@@ -2448,6 +2462,36 @@ fn stopping_the_server_closes_an_idle_subscribed_connection() {
         "closed after {:?}",
         stopped.elapsed()
     );
+}
+
+#[test]
+fn a_subscription_made_after_a_rest_delivers_each_time() {
+    let broadcaster = Broadcaster::new();
+    let handle = start_test_server_with_broadcaster(
+        Arc::new(MockBackend::default()),
+        "tok",
+        ScopeSet::default_read_only(),
+        broadcaster.clone(),
+    );
+    let mut sock = connect_plain(handle.port());
+    hello(&mut sock, 1, PROTOCOL_VERSION, Some("tok"), &["read"]);
+
+    for pane in [7, 8] {
+        let id = subscribe(&mut sock, 2, json!({ "events": ["output"] }));
+        for _ in 0..2 {
+            broadcaster.broadcast_output(pane, 0, vec![]);
+            let notification = recv_notification(&mut sock);
+            assert_eq!(notification["method"], "noa.output");
+            assert_eq!(notification["params"]["paneId"], pane.to_string());
+        }
+        send_rpc(
+            &mut sock,
+            3,
+            "noa.unsubscribe",
+            json!({ "subscriptionId": id }),
+        );
+        assert_eq!(recv_json(&mut sock)["id"], 3);
+    }
 }
 
 // ---- F-3: bounded WS message size ----

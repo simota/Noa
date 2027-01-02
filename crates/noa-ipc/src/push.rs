@@ -9,11 +9,19 @@
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::attach::AttachRegistry;
+use crate::error::IpcError;
+use crate::layout::{Visibility, WindowLayout};
 use crate::protocol::{EventKind, FieldMask, Panel, Row};
+#[cfg(unix)]
+use crate::rest::{Waker, Wakes, wake_pair};
 
 const DEFAULT_QUEUE_CAP: usize = 256;
 
@@ -29,6 +37,7 @@ pub struct EventMask(u8);
 impl EventMask {
     pub const STATE_CHANGED: EventMask = EventMask(1 << 0);
     pub const OUTPUT: EventMask = EventMask(1 << 1);
+    pub const LAYOUT: EventMask = EventMask(1 << 2);
 
     pub fn contains(self, other: EventMask) -> bool {
         self.0 & other.0 != 0
@@ -44,6 +53,7 @@ impl EventMask {
             mask.insert(match e {
                 EventKind::StateChanged => EventMask::STATE_CHANGED,
                 EventKind::Output => EventMask::OUTPUT,
+                EventKind::Layout => EventMask::LAYOUT,
             });
         }
         mask
@@ -64,6 +74,12 @@ pub enum QueuedNotification {
         lines: Vec<Row>,
         dropped: bool,
     },
+    Layout {
+        windows: Vec<WindowLayout>,
+        removed_window_group_ids: Vec<u64>,
+        dropped: bool,
+        moves_panes: bool,
+    },
 }
 
 struct QueueInner {
@@ -72,6 +88,50 @@ struct QueueInner {
     /// the client. Carried forward across `drain()` calls until an `Output`
     /// notification is available to tag (FR-17).
     dropped_pending: bool,
+    layout_dropped: bool,
+}
+
+impl QueueInner {
+    fn supersede_layouts(&mut self, newer: &mut QueuedNotification) {
+        let QueuedNotification::Layout {
+            windows: newer_windows,
+            removed_window_group_ids: newer_removed,
+            dropped: newer_dropped,
+            moves_panes: newer_moves_panes,
+        } = newer
+        else {
+            return;
+        };
+        let superseded: HashSet<u64> = newer_windows
+            .iter()
+            .map(|window| window.window_group_id.0)
+            .chain(newer_removed.iter().copied())
+            .collect();
+        self.items.retain_mut(|item| {
+            let QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids,
+                dropped,
+                moves_panes,
+            } = item
+            else {
+                return true;
+            };
+            let queued = windows.len() + removed_window_group_ids.len();
+            windows.retain(|window| !superseded.contains(&window.window_group_id.0));
+            removed_window_group_ids.retain(|id| !superseded.contains(id));
+            let left = windows.len() + removed_window_group_ids.len();
+            if *moves_panes && left < queued {
+                newer_windows.append(windows);
+                newer_removed.append(removed_window_group_ids);
+                *newer_moves_panes = true;
+            } else if left > 0 {
+                return true;
+            }
+            *newer_dropped |= *dropped;
+            false
+        });
+    }
 }
 
 /// A bounded, wait-free (mutex-protected, uncontended-fast) per-connection
@@ -80,6 +140,8 @@ struct QueueInner {
 pub struct PushQueue {
     inner: Mutex<QueueInner>,
     cap: usize,
+    #[cfg(unix)]
+    wake: OnceLock<Option<(Waker, Wakes)>>,
 }
 
 impl PushQueue {
@@ -88,18 +150,56 @@ impl PushQueue {
             inner: Mutex::new(QueueInner {
                 items: VecDeque::with_capacity(cap),
                 dropped_pending: false,
+                layout_dropped: false,
             }),
             cap,
+            #[cfg(unix)]
+            wake: OnceLock::new(),
         }
     }
 
-    pub fn push(&self, item: QueuedNotification) {
+    #[cfg(unix)]
+    pub(crate) fn can_end_a_sleep(&self) -> bool {
+        self.wake.get_or_init(|| wake_pair().ok()).is_some()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn can_end_a_sleep(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sleep_until_a_push_or_input(&self, socket: RawFd) {
+        if let Some(Some((_, wakes))) = self.wake.get() {
+            wakes.sleep(Some(socket), None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wake(&self) {
+        if let Some(Some((waker, _))) = self.wake.get() {
+            waker.wake();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wake(&self) {}
+
+    pub fn push(&self, mut item: QueuedNotification) {
         let mut guard = self.inner.lock();
+        let was_empty = guard.items.is_empty();
+        guard.supersede_layouts(&mut item);
         if guard.items.len() >= self.cap {
-            guard.items.pop_front();
-            guard.dropped_pending = true;
+            match guard.items.pop_front() {
+                Some(QueuedNotification::Layout { .. }) => guard.layout_dropped = true,
+                _ => guard.dropped_pending = true,
+            }
         }
         guard.items.push_back(item);
+        drop(guard);
+        if was_empty {
+            self.wake();
+        }
     }
 
     /// Drains all queued notifications, tagging the most recent `Output` or
@@ -110,18 +210,29 @@ impl PushQueue {
         let mut guard = self.inner.lock();
         let mut out: Vec<QueuedNotification> = guard.items.drain(..).collect();
         if guard.dropped_pending
-            && let Some(idx) = out.iter().rposition(|n| {
-                matches!(
-                    n,
-                    QueuedNotification::Output { .. } | QueuedNotification::StateChanged { .. }
-                )
+            && let Some(dropped) = out.iter_mut().rev().find_map(|item| match item {
+                QueuedNotification::Output { dropped, .. }
+                | QueuedNotification::StateChanged { dropped, .. } => Some(dropped),
+                QueuedNotification::Layout { .. } => None,
             })
         {
-            match &mut out[idx] {
-                QueuedNotification::Output { dropped, .. } => *dropped = true,
-                QueuedNotification::StateChanged { dropped, .. } => *dropped = true,
-            }
+            *dropped = true;
             guard.dropped_pending = false;
+        }
+        if std::mem::take(&mut guard.layout_dropped) {
+            let last_layout = out.iter_mut().rev().find_map(|item| match item {
+                QueuedNotification::Layout { dropped, .. } => Some(dropped),
+                _ => None,
+            });
+            match last_layout {
+                Some(dropped) => *dropped = true,
+                None => out.push(QueuedNotification::Layout {
+                    windows: Vec::new(),
+                    removed_window_group_ids: Vec::new(),
+                    dropped: true,
+                    moves_panes: false,
+                }),
+            }
         }
         out
     }
@@ -190,6 +301,10 @@ impl SubFilter {
             .is_none_or(|ids| ids.contains(&pane_id))
     }
 
+    fn takes_layouts(&self) -> bool {
+        self.events.contains(EventMask::LAYOUT)
+    }
+
     fn takes_state_changed_for(&self, pane_id: u64) -> bool {
         self.events.contains(EventMask::STATE_CHANGED) && self.covers_pane(pane_id)
     }
@@ -205,6 +320,88 @@ impl SubFilter {
 struct ConnEntry {
     queue: Arc<PushQueue>,
     subs: Vec<SubFilter>,
+    known_windows: HashMap<u64, WindowLayout>,
+    held_layouts: Option<PushQueue>,
+}
+
+impl ConnEntry {
+    fn take_layout(&mut self, windows: Vec<WindowLayout>, closed: Vec<u64>, dropped: bool) {
+        if let Some(held) = &self.held_layouts {
+            held.push(QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids: closed,
+                dropped,
+                moves_panes: true,
+            });
+            return;
+        }
+        let Self {
+            queue,
+            subs,
+            known_windows,
+            ..
+        } = self;
+        let shows = |pane_id| {
+            subs.iter()
+                .any(|sub| sub.takes_layouts() && sub.covers_pane(pane_id))
+        };
+        let unfiltered = subs
+            .iter()
+            .any(|sub| sub.takes_layouts() && sub.pane_ids.is_none());
+        let moves_panes = windows.iter().any(|window| {
+            let id = window.window_group_id.0;
+            windows
+                .iter()
+                .map(|other| other.window_group_id.0)
+                .chain(closed.iter().copied())
+                .filter(|other| *other != id)
+                .filter_map(|other| known_windows.get(&other))
+                .any(|other_before| other_before.shares_a_pane_with(window))
+        });
+        let mut removed = closed;
+        removed.retain(|id| {
+            let known = known_windows.remove(id);
+            unfiltered || known.is_some_and(|window| window.visibility(&shows) > Visibility::Hidden)
+        });
+        let mut visible = Vec::with_capacity(windows.len());
+        for window in windows {
+            let id = window.window_group_id.0;
+            let part = window.visible_part(&shows);
+            let known = known_windows.remove(&id);
+            if known
+                .as_ref()
+                .is_some_and(|known| window.visibility(&shows) < known.visibility(&shows))
+            {
+                removed.push(id);
+            } else if known.is_some() || part.is_some() {
+                known_windows.insert(id, window);
+            }
+            visible.extend(part);
+        }
+        if dropped || !visible.is_empty() || !removed.is_empty() {
+            queue.push(QueuedNotification::Layout {
+                windows: visible,
+                removed_window_group_ids: removed,
+                dropped,
+                moves_panes,
+            });
+        }
+    }
+
+    fn release_held_layouts(&mut self) {
+        let held = self.held_layouts.take();
+        for item in held.iter().flat_map(PushQueue::drain) {
+            if let QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids,
+                dropped,
+                ..
+            } = item
+            {
+                self.take_layout(windows, removed_window_group_ids, dropped);
+            }
+        }
+    }
 }
 
 /// The server-wide push handle. Cheap to clone; every clone shares the same
@@ -266,6 +463,8 @@ impl Broadcaster {
             ConnEntry {
                 queue: queue.clone(),
                 subs: Vec::new(),
+                known_windows: HashMap::new(),
+                held_layouts: None,
             },
         );
         (id, queue)
@@ -314,12 +513,25 @@ impl Broadcaster {
     /// under the registry lock, so a subscription acknowledged before this
     /// call is seen.
     pub fn has_state_changed_subscribers(&self) -> bool {
-        self.conns.lock().values().any(|entry| {
-            entry
-                .subs
-                .iter()
-                .any(|sub| sub.events.contains(EventMask::STATE_CHANGED))
-        })
+        self.has_subscribers(EventMask::STATE_CHANGED)
+    }
+
+    pub fn has_layout_subscribers(&self) -> bool {
+        self.has_subscribers(EventMask::LAYOUT)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wake_pairs(&self) -> usize {
+        let conns = self.conns.lock();
+        let has_a_pair = |entry: &&ConnEntry| matches!(entry.queue.wake.get(), Some(Some(_)));
+        conns.values().filter(has_a_pair).count()
+    }
+
+    fn has_subscribers(&self, events: EventMask) -> bool {
+        self.conns
+            .lock()
+            .values()
+            .any(|entry| entry.subs.iter().any(|sub| sub.events.contains(events)))
     }
 
     /// Whether at least one live subscription would receive `noa.output`
@@ -390,6 +602,11 @@ impl Broadcaster {
             self.output_subscribers.fetch_add(1, Ordering::Relaxed);
         }
         Ok(sub_id)
+    }
+
+    pub(crate) fn has_subscription(&self, conn_id: u64) -> bool {
+        let conns = self.conns.lock();
+        conns.get(&conn_id).is_some_and(|it| !it.subs.is_empty())
     }
 
     pub fn remove_subscription(&self, conn_id: u64, subscription_id: u64) {
@@ -503,6 +720,35 @@ impl Broadcaster {
                 dropped: false,
             });
         }
+    }
+
+    pub fn broadcast_layout(&self, windows: Vec<WindowLayout>, removed_window_group_ids: Vec<u64>) {
+        for entry in self.conns.lock().values_mut() {
+            if entry.subs.iter().any(SubFilter::takes_layouts) {
+                entry.take_layout(windows.clone(), removed_window_group_ids.clone(), false);
+            }
+        }
+    }
+
+    pub(crate) fn list_windows_for(
+        &self,
+        conn_id: u64,
+        list: impl FnOnce() -> Result<Vec<WindowLayout>, IpcError>,
+    ) -> Result<Vec<WindowLayout>, IpcError> {
+        if let Some(entry) = self.conns.lock().get_mut(&conn_id) {
+            entry.held_layouts = Some(PushQueue::new(DEFAULT_QUEUE_CAP));
+        }
+        let listed = list();
+        if let Some(entry) = self.conns.lock().get_mut(&conn_id) {
+            if let Ok(windows) = &listed {
+                entry.known_windows = windows
+                    .iter()
+                    .map(|window| (window.window_group_id.0, window.clone()))
+                    .collect();
+            }
+            entry.release_held_layouts();
+        }
+        listed
     }
 
     /// Enqueues at most one `noa.output` per connection per broadcast (R-5,
@@ -628,6 +874,61 @@ mod tests {
         match second.last().unwrap() {
             QueuedNotification::Output { dropped, .. } => assert!(*dropped),
             _ => panic!("expected output"),
+        }
+    }
+
+    #[test]
+    fn a_layout_that_replaces_a_dropped_one_is_marked_dropped() {
+        let window = |id: u64, revision| {
+            serde_json::from_value::<WindowLayout>(serde_json::json!({
+                "windowGroupId": id.to_string(),
+                "revision": revision,
+                "tabs": [{
+                    "windowId": id.to_string(),
+                    "title": "",
+                    "autoApprove": false,
+                    "operatedBy": null,
+                    "root": { "type": "pane", "paneId": id.to_string(), "cols": 80, "rows": 24 },
+                    "floats": [],
+                }],
+            }))
+            .unwrap()
+        };
+        let last = DEFAULT_QUEUE_CAP as u64 + 1;
+        for (changed, closed) in [(vec![window(last, 2)], vec![]), (vec![], vec![last])] {
+            let b = Broadcaster::new();
+            let (conn_id, queue) = b.register_connection();
+            b.add_subscription(conn_id, EventMask::LAYOUT, None)
+                .unwrap();
+            b.list_windows_for(conn_id, || {
+                for id in 1..=last {
+                    b.broadcast_layout(vec![window(id, 1)], vec![]);
+                }
+                Ok(Vec::new())
+            })
+            .unwrap();
+            b.broadcast_layout(changed.clone(), closed.clone());
+
+            let drained = queue.drain();
+            assert_eq!(drained.len(), DEFAULT_QUEUE_CAP);
+            let (newest, before) = drained.split_last().unwrap();
+            for item in before {
+                assert!(matches!(
+                    item,
+                    QueuedNotification::Layout { dropped: false, .. }
+                ));
+            }
+            let QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids,
+                dropped,
+                ..
+            } = newest
+            else {
+                panic!("expected layout");
+            };
+            assert_eq!((windows, removed_window_group_ids), (&changed, &closed));
+            assert!(dropped);
         }
     }
 

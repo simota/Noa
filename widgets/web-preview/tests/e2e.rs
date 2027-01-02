@@ -1847,6 +1847,8 @@ fn tells_an_appearance(world: &World) {
     session.ask(&["appearance", "--colors", "light", "--motion", "full"]);
     assert_eq!(of_the_page("conditions()"), "light/full");
     assert!(is_like(colour(), RED));
+    session.open(&url);
+    assert_eq!(of_the_page("first"), "light/full");
     let mut window = Window::open(session);
     window.live_picture("the light page", |_, picture| shows_at(picture, place, RED));
 

@@ -334,6 +334,7 @@ const SEPARATORS: [char; 2] = [EMPTY_CELL, '\u{a0}'];
 const PASTED_BLOCKS: [&str; 2] = ["[Pasted", "[Image"];
 const SHORTCUTS_HINT: &str = "? for shortcuts";
 const MODE_HINT: &str = "(shift+tab to cycle)";
+const AGENTS_HINT_START: &str = " · ← ";
 const VIM_INSERT: &str = "INSERT";
 
 type EmptyScreen = &'static [Part];
@@ -564,6 +565,7 @@ impl Line {
         let Some(mode) = text.strip_prefix("  ") else {
             return false;
         };
+        let mode = without_agents_hint(mode);
         let names_a_vim_mode = mode.starts_with("-- ") && vim_mode(mode).is_some();
         let ends_in_the_hint = mode.ends_with(MODE_HINT) && !mode.starts_with(EMPTY_CELL);
         names_a_vim_mode || mode == SHORTCUTS_HINT || ends_in_the_hint
@@ -587,6 +589,20 @@ impl Line {
         let typed = |(character, faint): &(char, bool)| !faint && *character != EMPTY_CELL;
         !self.0.iter().any(typed) && !PASTED_BLOCKS.iter().any(|block| text.contains(block))
     }
+}
+
+fn without_agents_hint(mode: &str) -> &str {
+    match mode.rsplit_once(AGENTS_HINT_START) {
+        Some((before, hint)) if is_agents_hint(hint) => before,
+        _ => mode,
+    }
+}
+
+fn is_agents_hint(hint: &str) -> bool {
+    hint.split_once(' ').is_some_and(|(count, noun)| {
+        (count == "for" && noun == "agents")
+            || (is_number(count) && matches!(noun, "agent" | "agents"))
+    })
 }
 
 fn vim_mode(text: &str) -> Option<&str> {
@@ -1817,6 +1833,21 @@ mod tests {
     }
 
     #[test]
+    fn claude_with_its_agents_hint_at_the_end_of_its_mode_row_takes_the_prompt() {
+        for hint in ["← for agents", "← 1 agent", "← 5 agents", "← 12 agents"] {
+            for mode in [
+                "⏵⏵ auto mode on (shift+tab to cycle)",
+                "-- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)",
+                "? for shortcuts",
+            ] {
+                let mut claude = ClaudeSample::new().last(&format!("  {mode} · {hint}"));
+                claude.input = placeholder("❯ ", "Try \"how do I log an error?\"");
+                takes_the_prompt("claude", claude.rows());
+            }
+        }
+    }
+
+    #[test]
     fn claude_with_nothing_after_its_vim_mode_takes_the_prompt() {
         let mut claude = ClaudeSample::new();
         claude.mode.spans.truncate(2);
@@ -1979,6 +2010,15 @@ mod tests {
             "   ⏵⏵ auto mode on (shift+tab to cycle)",
             "  ⏵⏵ auto mode on (shift+tab to cycle) 続き",
             "  ⏵⏵ auto mode on",
+            "  ⏵⏵ auto mode on · ← 5 agents",
+            "  下書き · ← 5 agents",
+            "  · ← 5 agents",
+            "  ← 5 agents",
+            "  ? for shortcuts · ← agents",
+            "  ? for shortcuts · ← 5 files",
+            "  ? for shortcuts · ← five agents",
+            "  ? for shortcuts · ← 5 agents 続き",
+            "  ? for shortcuts ← 5 agents",
         ] {
             refuses("claude", ClaudeSample::new().last(last).rows(), UNSURE);
         }
